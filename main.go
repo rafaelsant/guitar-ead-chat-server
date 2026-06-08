@@ -1,0 +1,57 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+)
+
+func main() {
+	// 1. Command Line Flags
+	port := flag.String("port", "8080", "Port to run the signaling and media server on")
+	useDevMode := flag.Bool("dev", true, "Enable local development authentication bypass (dev-token-UID)")
+	firebaseCreds := flag.String("firebase-credentials", "", "Path to the Firebase Service Account JSON credentials file")
+	flag.Parse()
+
+	log.Printf("[Server] Starting server on port %s...", *port)
+	log.Printf("[Server] Development mode authentication bypass: %t", *useDevMode)
+
+	// 2. Initialize WebRTC SFU Media Engine
+	initWebRTC()
+
+	// 3. Initialize Authenticator
+	ctx := context.Background()
+	
+	// If credentials file is provided, use it even if dev mode is set (to allow testing production flow)
+	credsPath := *firebaseCreds
+	if credsPath == "" {
+		// Fallback to environment variable if flag is empty
+		credsPath = os.Getenv("FIREBASE_CREDENTIALS")
+	}
+
+	auth, err := NewAuthenticator(ctx, credsPath, *useDevMode)
+	if err != nil {
+		log.Fatalf("[Server] Failed to initialize Firebase Authenticator: %v", err)
+	}
+	log.Println("[Server] Authenticator initialized successfully.")
+
+	// 4. Create Signaling Server
+	signalServer := NewSignalingServer(auth)
+
+	// 5. Register HTTP Handlers
+	http.HandleFunc("/ws", signalServer.HandleConnection)
+	http.HandleFunc("/health", HandleHealthCheck)
+
+	// Serve static files or client dashboard if we decide to compile flutter to the same build folder.
+	// For this PoC, running the client separately is cleaner. Let's add CORS headers if needed.
+	
+	// 6. Start HTTP Server
+	addr := fmt.Sprintf(":%s", *port)
+	log.Printf("[Server] WebSocket Signaling and WebRTC SFU listening on %s", addr)
+	if err := http.ListenAndServe(addr, nil); err != nil {
+		log.Fatalf("[Server] HTTP Server failed: %v", err)
+	}
+}

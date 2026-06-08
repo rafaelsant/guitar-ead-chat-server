@@ -1,0 +1,273 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+
+	"github.com/gorilla/websocket"
+	"github.com/pion/webrtc/v3"
+)
+
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool {
+		return true // Allow all origins for PoC
+	},
+}
+
+type SignalingServer struct {
+	auth *Authenticator
+}
+
+func NewSignalingServer(auth *Authenticator) *SignalingServer {
+	return &SignalingServer{auth: auth}
+}
+
+func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("[Signaling] Failed to upgrade connection: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	log.Println("[Signaling] New WebSocket client connected.")
+
+	var participant *Participant
+	var room *Room
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	defer func() {
+		if participant != nil && room != nil {
+			room.RemoveParticipant(participant.ID)
+			
+			// Broadcast that the user has left
+			leaveMsg, _ := json.Marshal(map[string]string{
+				"userId": participant.ID,
+			})
+			room.Broadcast(SignalMessage{
+				Type:    "leave",
+				Payload: leaveMsg,
+			}, participant.ID)
+		}
+		log.Println("[Signaling] WebSocket client disconnected and cleaned up.")
+	}()
+
+	for {
+		_, messageBytes, err := conn.ReadMessage()
+		if err != nil {
+			log.Printf("[Signaling] Connection read error: %v", err)
+			break
+		}
+
+		var signalMsg SignalMessage
+		if err := json.Unmarshal(messageBytes, &signalMsg); err != nil {
+			log.Printf("[Signaling] Error parsing signal message: %v", err)
+			continue
+		}
+
+		switch signalMsg.Type {
+		case "join":
+			var joinPayload JoinPayload
+			if err := json.Unmarshal(signalMsg.Payload, &joinPayload); err != nil {
+				log.Printf("[Signaling] Error parsing join payload: %v", err)
+				return
+			}
+
+			// 1. Authenticate the User
+			userProfile, err := s.auth.VerifyToken(ctx, joinPayload.Token)
+			if err != nil {
+				log.Printf("[Signaling] Auth failed: %v", err)
+				errMsg, _ := json.Marshal(map[string]string{"error": "Unauthorized: " + err.Error()})
+				_ = conn.WriteJSON(SignalMessage{Type: "error", Payload: errMsg})
+				return
+			}
+
+			// If joinPayload.Username is provided, use it, otherwise use display name or UID
+			username := joinPayload.Username
+			if username == "" {
+				username = userProfile.DisplayName
+			}
+			if username == "" {
+				username = userProfile.UID
+			}
+
+			log.Printf("[Signaling] Auth successful for user: %s (UID: %s)", username, userProfile.UID)
+
+			// 2. Get or create room
+			room = GetOrCreateRoom(joinPayload.RoomID)
+
+			// 3. Create WebRTC Peer Connection
+			config := webrtc.Configuration{
+				ICEServers: []webrtc.ICEServer{
+					{
+						URLs: []string{"stun:stun.l.google.com:19302"},
+					},
+				},
+			}
+
+			peerConnection, err := webrtcAPI.NewPeerConnection(config)
+			if err != nil {
+				log.Printf("[Signaling] Failed to create peer connection: %v", err)
+				return
+			}
+
+			participant = &Participant{
+				ID:             userProfile.UID,
+				Username:       username,
+				Room:           room,
+				Conn:           conn,
+				PeerConnection: peerConnection,
+				OutputTracks:   make(map[string]*webrtc.TrackLocalStaticRTP),
+				InputSenders:   make(map[string]*webrtc.RTPSender),
+			}
+
+			// Add participant to the room
+			room.AddParticipant(participant)
+
+			// Setup WebRTC Handlers
+			peerConnection.OnICECandidate(func(c *webrtc.ICECandidate) {
+				if c == nil {
+					return
+				}
+				candidateBytes, _ := json.Marshal(CandidatePayload{
+					Candidate: c.ToJSON(),
+				})
+				participant.Send(SignalMessage{
+					Type:    "candidate",
+					Payload: candidateBytes,
+				})
+			})
+
+			peerConnection.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+				log.Printf("[WebRTC] Received remote track: ID=%s, StreamID=%s, Kind=%s from User=%s", 
+					track.ID(), track.StreamID(), track.Kind(), participant.ID)
+				
+				if track.Kind() == webrtc.RTPCodecTypeAudio {
+					go participant.StartForwarding(track)
+				}
+			})
+
+			peerConnection.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
+				log.Printf("[WebRTC] Peer connection state changed to: %s for user: %s", s.String(), participant.ID)
+				if s == webrtc.PeerConnectionStateFailed || s == webrtc.PeerConnectionStateClosed {
+					// Handle cleaning up or closing WebSocket
+					cancel()
+				}
+			})
+
+			// 4. Send success join event to the client
+			successBytes, _ := json.Marshal(map[string]string{
+				"status": "success",
+				"userId": userProfile.UID,
+			})
+			participant.Send(SignalMessage{
+				Type:    "joined",
+				Payload: successBytes,
+			})
+
+			// 5. Subscribe to existing tracks in the room
+			room.SubscribeToExistingTracks(participant)
+
+			// Notify others in room that a user joined
+			joinedMsg, _ := json.Marshal(map[string]string{
+				"userId":   participant.ID,
+				"username": participant.Username,
+			})
+			room.Broadcast(SignalMessage{
+				Type:    "user_joined",
+				Payload: joinedMsg,
+			}, participant.ID)
+
+		case "offer":
+			if participant == nil || participant.PeerConnection == nil {
+				log.Println("[Signaling] Offer received before join")
+				continue
+			}
+
+			var sdpPayload SDPPayload
+			if err := json.Unmarshal(signalMsg.Payload, &sdpPayload); err != nil {
+				log.Printf("[Signaling] Error parsing SDP payload: %v", err)
+				continue
+			}
+
+			err := participant.PeerConnection.SetRemoteDescription(webrtc.SessionDescription{
+				Type: webrtc.SDPTypeOffer,
+				SDP:  sdpPayload.SDP,
+			})
+			if err != nil {
+				log.Printf("[Signaling] Failed to set remote description (Offer): %v", err)
+				continue
+			}
+
+			answer, err := participant.PeerConnection.CreateAnswer(nil)
+			if err != nil {
+				log.Printf("[Signaling] Failed to create answer: %v", err)
+				continue
+			}
+
+			// Sets local description and triggers gathering of ICE candidates
+			err = participant.PeerConnection.SetLocalDescription(answer)
+			if err != nil {
+				log.Printf("[Signaling] Failed to set local description: %v", err)
+				continue
+			}
+
+			answerBytes, _ := json.Marshal(SDPPayload{SDP: answer.SDP})
+			participant.Send(SignalMessage{
+				Type:    "answer",
+				Payload: answerBytes,
+			})
+			log.Printf("[Signaling] Generated and sent SDP Answer to user: %s", participant.ID)
+
+		case "answer":
+			if participant == nil || participant.PeerConnection == nil {
+				log.Println("[Signaling] Answer received before join")
+				continue
+			}
+
+			var sdpPayload SDPPayload
+			if err := json.Unmarshal(signalMsg.Payload, &sdpPayload); err != nil {
+				log.Printf("[Signaling] Error parsing SDP payload: %v", err)
+				continue
+			}
+
+			err := participant.PeerConnection.SetRemoteDescription(webrtc.SessionDescription{
+				Type: webrtc.SDPTypeAnswer,
+				SDP:  sdpPayload.SDP,
+			})
+			if err != nil {
+				log.Printf("[Signaling] Failed to set remote description (Answer): %v", err)
+				continue
+			}
+			log.Printf("[Signaling] Remote Answer description set for user: %s", participant.ID)
+
+		case "candidate":
+			if participant == nil || participant.PeerConnection == nil {
+				log.Println("[Signaling] Candidate received before join")
+				continue
+			}
+
+			var candidatePayload CandidatePayload
+			if err := json.Unmarshal(signalMsg.Payload, &candidatePayload); err != nil {
+				log.Printf("[Signaling] Error parsing candidate payload: %v", err)
+				continue
+			}
+
+			err := participant.PeerConnection.AddICECandidate(candidatePayload.Candidate)
+			if err != nil {
+				log.Printf("[Signaling] Failed to add ICE candidate: %v", err)
+				continue
+			}
+			log.Printf("[Signaling] Added ICE candidate for user: %s", participant.ID)
+		}
+	}
+}
+
+// Simple health check endpoint
+func HandleHealthCheck(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("Server is healthy"))
+}
