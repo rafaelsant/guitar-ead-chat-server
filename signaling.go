@@ -85,7 +85,6 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				return
 			}
 
-			// If joinPayload.Username is provided, use it, otherwise use display name or UID
 			username := joinPayload.Username
 			if username == "" {
 				username = userProfile.DisplayName
@@ -96,22 +95,37 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 
 			log.Printf("[Signaling] Auth successful for user: %s (UID: %s)", username, userProfile.UID)
 
-			// 2. Get or create room
-			room = GetOrCreateRoom(joinPayload.RoomID)
+			// 2. Get or create room with metadata
+			room = GetOrCreateRoom(joinPayload.RoomID, joinPayload.CallType, joinPayload.MaxParticipants, joinPayload.TimeLimitMinutes)
 
-			// 3. Create WebRTC Peer Connection
-			config := webrtc.Configuration{
-				ICEServers: []webrtc.ICEServer{
-					{
-						URLs: []string{"stun:stun.l.google.com:19302"},
-					},
-				},
-			}
-
-			peerConnection, err := webrtcAPI.NewPeerConnection(config)
-			if err != nil {
-				log.Printf("[Signaling] Failed to create peer connection: %v", err)
+			// Enforce Participant Count Limit
+			room.mu.Lock()
+			if len(room.Participants) >= room.MaxParticipants {
+				room.mu.Unlock()
+				log.Printf("[Signaling] Room %s is full. Limit: %d", room.ID, room.MaxParticipants)
+				errMsg, _ := json.Marshal(map[string]string{"error": "Room is full"})
+				_ = conn.WriteJSON(SignalMessage{Type: "error", Payload: errMsg})
 				return
+			}
+			room.mu.Unlock()
+
+			// 3. Create WebRTC Peer Connection (SFU Only)
+			var peerConnection *webrtc.PeerConnection
+			if room.CallType == "sfu" {
+				config := webrtc.Configuration{
+					ICEServers: []webrtc.ICEServer{
+						{
+							URLs: []string{"stun:stun.l.google.com:19302"},
+						},
+					},
+				}
+
+				var err error
+				peerConnection, err = webrtcAPI.NewPeerConnection(config)
+				if err != nil {
+					log.Printf("[Signaling] Failed to create peer connection: %v", err)
+					return
+				}
 			}
 
 			participant = &Participant{
@@ -127,49 +141,54 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			// Add participant to the room
 			room.AddParticipant(participant)
 
-			// Setup WebRTC Handlers
-			peerConnection.OnICECandidate(func(c *webrtc.ICECandidate) {
-				if c == nil {
-					return
-				}
-				candidateBytes, _ := json.Marshal(CandidatePayload{
-					Candidate: c.ToJSON(),
+			if room.CallType == "sfu" && peerConnection != nil {
+				// Setup WebRTC Handlers (SFU Only)
+				peerConnection.OnICECandidate(func(c *webrtc.ICECandidate) {
+					if c == nil {
+						return
+					}
+					candidateBytes, _ := json.Marshal(CandidatePayload{
+						Candidate: c.ToJSON(),
+					})
+					participant.Send(SignalMessage{
+						Type:    "candidate",
+						Payload: candidateBytes,
+					})
 				})
-				participant.Send(SignalMessage{
-					Type:    "candidate",
-					Payload: candidateBytes,
+
+				peerConnection.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+					log.Printf("[WebRTC] Received remote track: ID=%s, StreamID=%s, Kind=%s from User=%s", 
+						track.ID(), track.StreamID(), track.Kind(), participant.ID)
+					
+					// Forward both Audio and Video tracks for SFU
+					if track.Kind() == webrtc.RTPCodecTypeAudio || track.Kind() == webrtc.RTPCodecTypeVideo {
+						go participant.StartForwarding(track)
+					}
 				})
-			})
 
-			peerConnection.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-				log.Printf("[WebRTC] Received remote track: ID=%s, StreamID=%s, Kind=%s from User=%s", 
-					track.ID(), track.StreamID(), track.Kind(), participant.ID)
-				
-				if track.Kind() == webrtc.RTPCodecTypeAudio {
-					go participant.StartForwarding(track)
-				}
-			})
-
-			peerConnection.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-				log.Printf("[WebRTC] Peer connection state changed to: %s for user: %s", s.String(), participant.ID)
-				if s == webrtc.PeerConnectionStateFailed || s == webrtc.PeerConnectionStateClosed {
-					// Handle cleaning up or closing WebSocket
-					cancel()
-				}
-			})
+				peerConnection.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
+					log.Printf("[WebRTC] Peer connection state changed to: %s for user: %s", s.String(), participant.ID)
+					if s == webrtc.PeerConnectionStateFailed || s == webrtc.PeerConnectionStateClosed {
+						cancel()
+					}
+				})
+			}
 
 			// 4. Send success join event to the client
 			successBytes, _ := json.Marshal(map[string]string{
-				"status": "success",
-				"userId": userProfile.UID,
+				"status":   "success",
+				"userId":   userProfile.UID,
+				"callType": room.CallType,
 			})
 			participant.Send(SignalMessage{
 				Type:    "joined",
 				Payload: successBytes,
 			})
 
-			// 5. Subscribe to existing tracks in the room
-			room.SubscribeToExistingTracks(participant)
+			if room.CallType == "sfu" {
+				// 5. Subscribe to existing tracks in the room (SFU Only)
+				room.SubscribeToExistingTracks(participant)
+			}
 
 			// Notify others in room that a user joined
 			joinedMsg, _ := json.Marshal(map[string]string{
@@ -182,8 +201,39 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			}, participant.ID)
 
 		case "offer":
-			if participant == nil || participant.PeerConnection == nil {
+			if participant == nil {
 				log.Println("[Signaling] Offer received before join")
+				continue
+			}
+
+			if room.CallType == "p2p" {
+				// Route directly to target client in P2P mode
+				var sdpPayload SDPPayload
+				if err := json.Unmarshal(signalMsg.Payload, &sdpPayload); err != nil {
+					log.Printf("[Signaling] Error parsing SDP payload: %v", err)
+					continue
+				}
+
+				targetID := sdpPayload.TargetUserID
+				room.mu.RLock()
+				targetPeer, exists := room.Participants[targetID]
+				room.mu.RUnlock()
+
+				if exists {
+					forwardPayload, _ := json.Marshal(map[string]string{
+						"sdp":          sdpPayload.SDP,
+						"senderUserId": participant.ID,
+					})
+					targetPeer.Send(SignalMessage{
+						Type:    "offer",
+						Payload: forwardPayload,
+					})
+					log.Printf("[Signaling] Forwarded P2P Offer from %s to %s", participant.ID, targetID)
+				}
+				continue
+			}
+
+			if participant.PeerConnection == nil {
 				continue
 			}
 
@@ -208,7 +258,6 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 
-			// Sets local description and triggers gathering of ICE candidates
 			err = participant.PeerConnection.SetLocalDescription(answer)
 			if err != nil {
 				log.Printf("[Signaling] Failed to set local description: %v", err)
@@ -223,8 +272,39 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			log.Printf("[Signaling] Generated and sent SDP Answer to user: %s", participant.ID)
 
 		case "answer":
-			if participant == nil || participant.PeerConnection == nil {
+			if participant == nil {
 				log.Println("[Signaling] Answer received before join")
+				continue
+			}
+
+			if room.CallType == "p2p" {
+				// Route directly to target client in P2P mode
+				var sdpPayload SDPPayload
+				if err := json.Unmarshal(signalMsg.Payload, &sdpPayload); err != nil {
+					log.Printf("[Signaling] Error parsing SDP payload: %v", err)
+					continue
+				}
+
+				targetID := sdpPayload.TargetUserID
+				room.mu.RLock()
+				targetPeer, exists := room.Participants[targetID]
+				room.mu.RUnlock()
+
+				if exists {
+					forwardPayload, _ := json.Marshal(map[string]string{
+						"sdp":          sdpPayload.SDP,
+						"senderUserId": participant.ID,
+					})
+					targetPeer.Send(SignalMessage{
+						Type:    "answer",
+						Payload: forwardPayload,
+					})
+					log.Printf("[Signaling] Forwarded P2P Answer from %s to %s", participant.ID, targetID)
+				}
+				continue
+			}
+
+			if participant.PeerConnection == nil {
 				continue
 			}
 
@@ -245,8 +325,40 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			log.Printf("[Signaling] Remote Answer description set for user: %s", participant.ID)
 
 		case "candidate":
-			if participant == nil || participant.PeerConnection == nil {
+			if participant == nil {
 				log.Println("[Signaling] Candidate received before join")
+				continue
+			}
+
+			if room.CallType == "p2p" {
+				// Route directly to target client in P2P mode
+				var candidatePayload CandidatePayload
+				if err := json.Unmarshal(signalMsg.Payload, &candidatePayload); err != nil {
+					log.Printf("[Signaling] Error parsing candidate payload: %v", err)
+					continue
+				}
+
+				targetID := candidatePayload.TargetUserID
+				room.mu.RLock()
+				targetPeer, exists := room.Participants[targetID]
+				room.mu.RUnlock()
+
+				if exists {
+					candidateBytes, _ := json.Marshal(candidatePayload.Candidate)
+					forwardPayload, _ := json.Marshal(map[string]interface{}{
+						"candidate":    json.RawMessage(candidateBytes),
+						"senderUserId": participant.ID,
+					})
+					targetPeer.Send(SignalMessage{
+						Type:    "candidate",
+						Payload: forwardPayload,
+					})
+					log.Printf("[Signaling] Forwarded P2P Candidate from %s to %s", participant.ID, targetID)
+				}
+				continue
+			}
+
+			if participant.PeerConnection == nil {
 				continue
 			}
 

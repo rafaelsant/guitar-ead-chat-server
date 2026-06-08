@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v3"
@@ -17,17 +18,22 @@ type SignalMessage struct {
 }
 
 type JoinPayload struct {
-	RoomID   string `json:"roomId"`
-	Token    string `json:"token"`
-	Username string `json:"username"`
+	RoomID           string `json:"roomId"`
+	Token            string `json:"token"`
+	Username         string `json:"username"`
+	CallType         string `json:"callType"` // "p2p" or "sfu"
+	MaxParticipants  int    `json:"maxParticipants"`
+	TimeLimitMinutes int    `json:"timeLimitMinutes"`
 }
 
 type SDPPayload struct {
-	SDP string `json:"sdp"`
+	SDP          string `json:"sdp"`
+	TargetUserID string `json:"targetUserId,omitempty"`
 }
 
 type CandidatePayload struct {
-	Candidate webrtc.ICECandidateInit `json:"candidate"`
+	Candidate    webrtc.ICECandidateInit `json:"candidate"`
+	TargetUserID string                  `json:"targetUserId,omitempty"`
 }
 
 type TrackInfoPayload struct {
@@ -48,11 +54,15 @@ type Participant struct {
 }
 
 type Room struct {
-	ID           string
-	Participants map[string]*Participant
-	Tracks       map[string]*webrtc.TrackLocalStaticRTP // TrackID -> Track
-	TrackOwner   map[string]string                      // TrackID -> UserID
-	mu           sync.RWMutex
+	ID               string
+	Participants     map[string]*Participant
+	Tracks           map[string]*webrtc.TrackLocalStaticRTP // TrackID -> Track
+	TrackOwner       map[string]string                      // TrackID -> UserID
+	CallType         string                                 // "p2p" or "sfu"
+	MaxParticipants  int
+	TimeLimitMinutes int
+	CloseChan        chan struct{}
+	mu               sync.RWMutex
 }
 
 var (
@@ -75,22 +85,84 @@ func initWebRTC() {
 	log.Println("WebRTC API Initialized successfully.")
 }
 
-func GetOrCreateRoom(id string) *Room {
+func GetOrCreateRoom(id string, callType string, maxParticipants int, timeLimitMinutes int) *Room {
 	roomsMu.Lock()
 	defer roomsMu.Unlock()
 
 	r, exists := rooms[id]
 	if !exists {
+		// Default constraints if not provided
+		if maxParticipants <= 0 {
+			maxParticipants = 4
+		}
+		if timeLimitMinutes <= 0 {
+			timeLimitMinutes = 40
+		}
 		r = &Room{
-			ID:           id,
-			Participants: make(map[string]*Participant),
-			Tracks:       make(map[string]*webrtc.TrackLocalStaticRTP),
-			TrackOwner:   make(map[string]string),
+			ID:               id,
+			Participants:     make(map[string]*Participant),
+			Tracks:           make(map[string]*webrtc.TrackLocalStaticRTP),
+			TrackOwner:       make(map[string]string),
+			CallType:         callType,
+			MaxParticipants:  maxParticipants,
+			TimeLimitMinutes: timeLimitMinutes,
+			CloseChan:        make(chan struct{}),
 		}
 		rooms[id] = r
-		log.Printf("[SFU] Created Room: %s", id)
+		log.Printf("[SFU] Created Room: %s (Type: %s, MaxUsers: %d, Timeout: %d mins)", id, callType, maxParticipants, timeLimitMinutes)
+
+		if callType == "sfu" && timeLimitMinutes > 0 {
+			go r.startTimeoutTimer(time.Duration(timeLimitMinutes) * time.Minute)
+		}
 	}
 	return r
+}
+
+func (r *Room) startTimeoutTimer(duration time.Duration) {
+	select {
+	case <-time.After(duration):
+		log.Printf("[SFU] Room %s reached session time limit of %v. Closing room.", r.ID, duration)
+		r.CloseRoom("call_timeout")
+	case <-r.CloseChan:
+		return
+	}
+}
+
+func (r *Room) CloseRoom(reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	select {
+	case <-r.CloseChan:
+		return
+	default:
+		close(r.CloseChan)
+	}
+
+	closePayload, _ := json.Marshal(map[string]string{"reason": reason})
+	msg := SignalMessage{
+		Type:    "call_ended",
+		Payload: closePayload,
+	}
+	data, _ := json.Marshal(msg)
+
+	for _, p := range r.Participants {
+		p.mu.Lock()
+		_ = p.Conn.WriteMessage(websocket.TextMessage, data)
+		_ = p.Conn.Close()
+		if p.PeerConnection != nil {
+			_ = p.PeerConnection.Close()
+		}
+		p.mu.Unlock()
+	}
+
+	r.Participants = make(map[string]*Participant)
+	r.Tracks = make(map[string]*webrtc.TrackLocalStaticRTP)
+	r.TrackOwner = make(map[string]string)
+
+	roomsMu.Lock()
+	delete(rooms, r.ID)
+	roomsMu.Unlock()
 }
 
 func (r *Room) AddParticipant(p *Participant) {
@@ -109,19 +181,23 @@ func (r *Room) RemoveParticipant(userId string) {
 	}
 	delete(r.Participants, userId)
 
-	// Remove any tracks associated with this participant
 	for trackId, ownerId := range r.TrackOwner {
 		if ownerId == userId {
 			delete(r.Tracks, trackId)
 			delete(r.TrackOwner, trackId)
 		}
 	}
+	empty := len(r.Participants) == 0
 	r.mu.Unlock()
 
 	if p.PeerConnection != nil {
 		_ = p.PeerConnection.Close()
 	}
 	log.Printf("[SFU] Participant %s (%s) left room %s", p.Username, p.ID, r.ID)
+
+	if empty {
+		r.CloseRoom("empty")
+	}
 }
 
 func (r *Room) Broadcast(msg SignalMessage, excludeUserID string) {
