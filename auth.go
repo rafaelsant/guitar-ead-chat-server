@@ -23,39 +23,49 @@ type UserProfile struct {
 }
 
 func NewAuthenticator(ctx context.Context, serviceAccountKeyPath string, useDevMode bool) (*Authenticator, error) {
-	if useDevMode {
-		return &Authenticator{useDevMode: true}, nil
-	}
-
 	var app *firebase.App
 	var err error
+	config := &firebase.Config{ProjectID: "guitar-ead-chat"}
 
 	if serviceAccountKeyPath != "" {
 		opt := option.WithCredentialsFile(serviceAccountKeyPath)
-		app, err = firebase.NewApp(ctx, nil, opt)
+		app, err = firebase.NewApp(ctx, config, opt)
 	} else {
-		app, err = firebase.NewApp(ctx, nil)
+		// Try initializing with Application Default Credentials first
+		app, err = firebase.NewApp(ctx, config)
+	}
+
+	var client *auth.Client
+	if err == nil {
+		client, err = app.Auth(ctx)
+	}
+
+	// If initialization failed (e.g. no default credentials found when creating Auth client)
+	if err != nil {
+		// Fallback to unauthenticated app (sufficient for locally verifying ID tokens via public keys)
+		app, err = firebase.NewApp(ctx, config, option.WithoutAuthentication())
+		if err == nil {
+			client, err = app.Auth(ctx)
+		}
 	}
 
 	if err != nil {
-		return nil, err
-	}
-
-	client, err := app.Auth(ctx)
-	if err != nil {
+		if useDevMode {
+			return &Authenticator{useDevMode: true}, nil
+		}
 		return nil, err
 	}
 
 	return &Authenticator{
 		firebaseApp: app,
 		authClient:  client,
-		useDevMode:  false,
+		useDevMode:  useDevMode,
 	}, nil
 }
 
 func (a *Authenticator) VerifyToken(ctx context.Context, idToken string) (*UserProfile, error) {
-	if a.useDevMode {
-		if strings.HasPrefix(idToken, "dev-token-") {
+	if strings.HasPrefix(idToken, "dev-token-") {
+		if a.useDevMode {
 			userId := strings.TrimPrefix(idToken, "dev-token-")
 			return &UserProfile{
 				UID:         userId,
@@ -63,7 +73,11 @@ func (a *Authenticator) VerifyToken(ctx context.Context, idToken string) (*UserP
 				Email:       userId + "@example.com",
 			}, nil
 		}
-		return nil, errors.New("invalid dev token: must start with dev-token-")
+		return nil, errors.New("dev tokens are only allowed in dev mode")
+	}
+
+	if a.authClient == nil {
+		return nil, errors.New("firebase authentication client is not initialized")
 	}
 
 	token, err := a.authClient.VerifyIDToken(ctx, idToken)

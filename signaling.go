@@ -374,6 +374,14 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 			log.Printf("[Signaling] Added ICE candidate for user: %s", participant.ID)
+
+		case "chat":
+			if participant == nil {
+				log.Println("[Signaling] Chat message received before join")
+				continue
+			}
+			// Broadcast the chat message to all other participants in the room
+			room.Broadcast(signalMsg, participant.ID)
 		}
 	}
 }
