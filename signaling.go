@@ -260,10 +260,10 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				Payload: successBytes,
 			})
 
-			if room.CallType == "sfu" {
-				// 6. Subscribe to existing tracks in the room (SFU Only)
-				room.SubscribeToExistingTracks(participant)
-			}
+			// 6. (SFU) The room's existing tracks are added once the client's
+			// first offer is answered; see the "offer" case. Added earlier,
+			// Pion would pair the client's own camera/mic m-lines with the
+			// SFU's send-only transceivers and never receive its media.
 
 			// Notify others in room that a user joined
 			joinedMsg, _ := json.Marshal(map[string]string{
@@ -318,11 +318,15 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 
-			if _, err := participant.HandleOffer(sdpPayload.SDP); err != nil {
+			_, first, err := participant.HandleOffer(sdpPayload.SDP)
+			if err != nil {
 				log.Printf("[Signaling] Failed to handle offer from %s: %v", participant.ID, err)
 				continue
 			}
 			log.Printf("[Signaling] Generated and sent SDP Answer to user: %s", participant.ID)
+			if first {
+				room.SubscribeToExistingTracks(participant)
+			}
 
 		case "answer":
 			if participant == nil {
@@ -426,6 +430,43 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 			log.Printf("[Signaling] Added ICE candidate for user: %s", participant.ID)
+
+		case "track_source", "track_ended":
+			// A client labels one of its tracks (e.g. the picking-hand camera)
+			// before offering it, or says it stopped publishing a track.
+			if participant == nil {
+				continue
+			}
+			var trackPayload TrackSourcePayload
+			if err := json.Unmarshal(signalMsg.Payload, &trackPayload); err != nil || trackPayload.TrackID == "" {
+				log.Printf("[Signaling] Invalid %s payload from %s: %v", signalMsg.Type, participant.ID, err)
+				continue
+			}
+
+			if room.CallType == "p2p" {
+				room.mu.RLock()
+				targetPeer, exists := room.Participants[trackPayload.TargetUserID]
+				room.mu.RUnlock()
+				if exists {
+					forwardPayload, _ := json.Marshal(map[string]string{
+						"trackId":      trackPayload.TrackID,
+						"streamId":     trackPayload.StreamID,
+						"source":       trackPayload.Source,
+						"senderUserId": participant.ID,
+					})
+					targetPeer.Send(SignalMessage{Type: signalMsg.Type, Payload: forwardPayload})
+				}
+				continue
+			}
+
+			if signalMsg.Type == "track_source" {
+				participant.mu.Lock()
+				participant.TrackSources[trackPayload.TrackID] = trackPayload.Source
+				participant.mu.Unlock()
+				log.Printf("[Signaling] User %s labelled track %s as %q", participant.ID, trackPayload.TrackID, trackPayload.Source)
+			} else {
+				room.RemoveTrack(trackPayload.TrackID, participant.ID)
+			}
 
 		case "chat":
 			if participant == nil {

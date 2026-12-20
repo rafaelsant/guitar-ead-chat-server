@@ -48,6 +48,23 @@ type TrackInfoPayload struct {
 	TrackID  string `json:"trackId"`
 	UserID   string `json:"userId"`
 	Username string `json:"username"`
+	// Source says what a track shows when it is not the main camera or mic,
+	// e.g. "camera2" for the picking-hand camera. Empty for the main camera.
+	Source string `json:"source,omitempty"`
+	// StreamID is the forwarded track's stream id. Browsers give received
+	// tracks their own random ids, so clients match track_info to an
+	// incoming track by stream id.
+	StreamID string `json:"streamId,omitempty"`
+}
+
+// TrackSourcePayload is sent by a client to label one of its own tracks
+// ("track_source", before the offer that carries the track) or to say it
+// stopped publishing a track ("track_ended").
+type TrackSourcePayload struct {
+	TrackID      string `json:"trackId"`
+	StreamID     string `json:"streamId,omitempty"` // lets a P2P partner match the track
+	Source       string `json:"source,omitempty"`
+	TargetUserID string `json:"targetUserId,omitempty"` // P2P only
 }
 
 type Participant struct {
@@ -58,6 +75,9 @@ type Participant struct {
 	PeerConnection *webrtc.PeerConnection
 	OutputTracks   map[string]*webrtc.TrackLocalStaticRTP // Tracks this participant publishes
 	InputSenders   map[string]*webrtc.RTPSender           // Senders to receive others' tracks
+	// TrackSources are labels this participant gave its own tracks (TrackID ->
+	// source), sent with track_source before the offer carrying the track.
+	TrackSources map[string]string
 	// RemoteTracks are the incoming tracks this participant publishes, keyed by
 	// track ID. Their SSRCs are the target of keyframe requests (PLI).
 	RemoteTracks map[string]*webrtc.TrackRemote
@@ -87,6 +107,7 @@ func NewParticipant(id, username string, room *Room, conn *websocket.Conn, pc *w
 		OutputTracks:        make(map[string]*webrtc.TrackLocalStaticRTP),
 		InputSenders:        make(map[string]*webrtc.RTPSender),
 		RemoteTracks:        make(map[string]*webrtc.TrackRemote),
+		TrackSources:        make(map[string]string),
 		lastKeyframeRequest: make(map[string]time.Time),
 	}
 }
@@ -96,6 +117,7 @@ type Room struct {
 	Participants     map[string]*Participant
 	Tracks           map[string]*webrtc.TrackLocalStaticRTP // TrackID -> Track
 	TrackOwner       map[string]string                      // TrackID -> UserID
+	TrackSource      map[string]string                      // TrackID -> source label ("" = main camera/mic)
 	CallType         string                                 // "p2p" or "sfu"
 	MaxParticipants  int
 	TimeLimitMinutes int
@@ -181,6 +203,7 @@ func GetOrCreateRoom(id string, callType string, maxParticipants int, timeLimitM
 			Participants:     make(map[string]*Participant),
 			Tracks:           make(map[string]*webrtc.TrackLocalStaticRTP),
 			TrackOwner:       make(map[string]string),
+			TrackSource:      make(map[string]string),
 			CallType:         callType,
 			MaxParticipants:  maxParticipants,
 			TimeLimitMinutes: timeLimitMinutes,
@@ -237,6 +260,7 @@ func (r *Room) CloseRoom(reason string) {
 	r.Participants = make(map[string]*Participant)
 	r.Tracks = make(map[string]*webrtc.TrackLocalStaticRTP)
 	r.TrackOwner = make(map[string]string)
+	r.TrackSource = make(map[string]string)
 
 	roomsMu.Lock()
 	delete(rooms, r.ID)
@@ -263,6 +287,7 @@ func (r *Room) RemoveParticipant(userId string) {
 		if ownerId == userId {
 			delete(r.Tracks, trackId)
 			delete(r.TrackOwner, trackId)
+			delete(r.TrackSource, trackId)
 		}
 	}
 	empty := len(r.Participants) == 0
@@ -354,38 +379,45 @@ func (p *Participant) renegotiateLocked() {
 	log.Printf("[SFU] Sent renegotiation Offer to participant %s", p.ID)
 }
 
-// HandleOffer applies an offer from the client and returns the SFU's answer.
-// If the SFU had its own offer outstanding (both sides offered at once), the
-// SFU's offer is rolled back, the client's wins, and the SFU re-offers after.
-func (p *Participant) HandleOffer(sdp string) (string, error) {
+// errOfferCollision means the client offered while the SFU's own offer was
+// still waiting for an answer.
+var errOfferCollision = errors.New("offer collision: SFU offer pending, client offer ignored")
+
+// HandleOffer applies an offer from the client and returns the SFU's answer,
+// and whether this was the client's first offer (the caller then sends it the
+// room's existing tracks).
+//
+// On an offer collision the SFU keeps its own offer and ignores the client's:
+// Pion v3 refuses SetLocalDescription(rollback). The client is the polite
+// side: when it receives our offer while its own is pending, the browser
+// rolls its offer back, answers, and then offers again.
+func (p *Participant) HandleOffer(sdp string) (string, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pc := p.PeerConnection
 
 	if pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
-		if err := pc.SetLocalDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeRollback}); err != nil {
-			return "", fmt.Errorf("rolling back SFU offer: %w", err)
-		}
-		p.pendingRenegotiation = true
+		return "", false, errOfferCollision
 	}
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}); err != nil {
-		return "", fmt.Errorf("setting remote offer: %w", err)
+		return "", false, fmt.Errorf("setting remote offer: %w", err)
 	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
-		return "", fmt.Errorf("creating answer: %w", err)
+		return "", false, fmt.Errorf("creating answer: %w", err)
 	}
 	if err := pc.SetLocalDescription(answer); err != nil {
-		return "", fmt.Errorf("setting local answer: %w", err)
+		return "", false, fmt.Errorf("setting local answer: %w", err)
 	}
 
 	answerBytes, _ := json.Marshal(SDPPayload{SDP: answer.SDP})
 	p.Send(SignalMessage{Type: "answer", Payload: answerBytes})
+	first := !p.initialNegotiationDone
 	p.initialNegotiationDone = true
 	if p.pendingRenegotiation {
 		p.renegotiateLocked()
 	}
-	return answer.SDP, nil
+	return answer.SDP, first, nil
 }
 
 // HandleAnswer applies the client's answer to an SFU renegotiation offer.
@@ -401,10 +433,11 @@ func (p *Participant) HandleAnswer(sdp string) error {
 	return nil
 }
 
-func (r *Room) AddTrack(track *webrtc.TrackLocalStaticRTP, ownerID string) {
+func (r *Room) AddTrack(track *webrtc.TrackLocalStaticRTP, ownerID string, source string) {
 	r.mu.Lock()
 	r.Tracks[track.ID()] = track
 	r.TrackOwner[track.ID()] = ownerID
+	r.TrackSource[track.ID()] = source
 	r.mu.Unlock()
 
 	// Add track to all other participants
@@ -421,7 +454,9 @@ func (r *Room) AddTrack(track *webrtc.TrackLocalStaticRTP, ownerID string) {
 		go func(p *Participant) {
 			defer wg.Done()
 			p.mu.Lock()
-			if p.PeerConnection == nil {
+			if p.PeerConnection == nil || !p.initialNegotiationDone {
+				// Not negotiated yet: SubscribeToExistingTracks picks this
+				// track up once the client's first offer is answered.
 				p.mu.Unlock()
 				return
 			}
@@ -437,13 +472,15 @@ func (r *Room) AddTrack(track *webrtc.TrackLocalStaticRTP, ownerID string) {
 				TrackID:  track.ID(),
 				UserID:   ownerID,
 				Username: username,
+				Source:   source,
+				StreamID: track.StreamID(),
 			})
 			p.Send(SignalMessage{
 				Type:    "track_info",
 				Payload: infoPayload,
 			})
 
-			sender, err := p.PeerConnection.AddTrack(track)
+			sender, err := addSendOnlyTrack(p.PeerConnection, track)
 			if err != nil {
 				log.Printf("[SFU] Failed to add track %s to participant %s: %v", track.ID(), p.ID, err)
 				p.mu.Unlock()
@@ -473,6 +510,10 @@ func (r *Room) SubscribeToExistingTracks(p *Participant) {
 		}
 
 		p.mu.Lock()
+		if _, already := p.InputSenders[trackID]; already || p.PeerConnection == nil {
+			p.mu.Unlock()
+			continue
+		}
 		owner, exists := r.Participants[ownerID]
 		username := "Unknown"
 		if exists {
@@ -483,13 +524,15 @@ func (r *Room) SubscribeToExistingTracks(p *Participant) {
 			TrackID:  track.ID(),
 			UserID:   ownerID,
 			Username: username,
+			Source:   r.TrackSource[trackID],
+			StreamID: track.StreamID(),
 		})
 		p.Send(SignalMessage{
 			Type:    "track_info",
 			Payload: infoPayload,
 		})
 
-		sender, err := p.PeerConnection.AddTrack(track)
+		sender, err := addSendOnlyTrack(p.PeerConnection, track)
 		if err != nil {
 			log.Printf("[SFU] Failed to add existing track %s to new participant %s: %v", trackID, p.ID, err)
 			p.mu.Unlock()
@@ -522,10 +565,11 @@ func (p *Participant) StartForwarding(remoteTrack *webrtc.TrackRemote) {
 	p.mu.Lock()
 	p.OutputTracks[remoteTrack.ID()] = localTrack
 	p.RemoteTracks[remoteTrack.ID()] = remoteTrack
+	source := p.TrackSources[remoteTrack.ID()]
 	p.mu.Unlock()
 
 	// Broadcast this new track to everyone else in the room
-	p.Room.AddTrack(localTrack, p.ID)
+	p.Room.AddTrack(localTrack, p.ID, source)
 
 	// Copy RTP packets from incoming remote track to local track
 	buf := make([]byte, 1500)
@@ -620,4 +664,66 @@ func (r *Room) RequestKeyframesForSubscriber(p *Participant) {
 	for _, id := range trackIDs {
 		r.RequestKeyframe(id)
 	}
+}
+
+// addSendOnlyTrack gives a forwarded track its own new m-line.
+// PeerConnection.AddTrack would reuse any video transceiver that has no sender
+// yet, including one the client opened as send-only (e.g. its second camera);
+// the browser would then never play the forwarded track.
+func addSendOnlyTrack(pc *webrtc.PeerConnection, track webrtc.TrackLocal) (*webrtc.RTPSender, error) {
+	transceiver, err := pc.AddTransceiverFromTrack(track, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionSendonly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("add transceiver: %w", err)
+	}
+	return transceiver.Sender(), nil
+}
+
+// RemoveTrack stops forwarding one published track (e.g. the picking-hand
+// camera being turned off) without the publisher leaving the room.
+func (r *Room) RemoveTrack(trackID string, ownerID string) {
+	r.mu.Lock()
+	if r.TrackOwner[trackID] != ownerID {
+		r.mu.Unlock()
+		return
+	}
+	source := r.TrackSource[trackID]
+	delete(r.Tracks, trackID)
+	delete(r.TrackOwner, trackID)
+	delete(r.TrackSource, trackID)
+	participants := make([]*Participant, 0, len(r.Participants))
+	for _, p := range r.Participants {
+		participants = append(participants, p)
+	}
+	r.mu.Unlock()
+
+	for _, p := range participants {
+		p.mu.Lock()
+		if p.ID == ownerID {
+			delete(p.OutputTracks, trackID)
+			delete(p.RemoteTracks, trackID)
+			delete(p.TrackSources, trackID)
+			p.mu.Unlock()
+			continue
+		}
+		sender, ok := p.InputSenders[trackID]
+		delete(p.InputSenders, trackID)
+		removed := false
+		if ok && p.PeerConnection != nil {
+			if err := p.PeerConnection.RemoveTrack(sender); err != nil {
+				log.Printf("[SFU] Failed to remove track %s from participant %s: %v", trackID, p.ID, err)
+			} else {
+				removed = true
+			}
+		}
+		if removed {
+			p.renegotiateLocked()
+		}
+		p.mu.Unlock()
+	}
+
+	payload, _ := json.Marshal(TrackInfoPayload{TrackID: trackID, UserID: ownerID, Source: source})
+	r.Broadcast(SignalMessage{Type: "track_removed", Payload: payload}, ownerID)
+	log.Printf("[SFU] Track %s (%q) from participant %s removed", trackID, source, ownerID)
 }
