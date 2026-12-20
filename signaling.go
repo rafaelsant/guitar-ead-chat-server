@@ -199,7 +199,8 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			var peerConnection *webrtc.PeerConnection
 			if room.CallType == "sfu" {
 				config := webrtc.Configuration{
-					ICEServers: s.iceConfig.ServerICEServers(),
+					ICEServers:         s.iceConfig.ServerICEServers(time.Now()),
+					ICETransportPolicy: s.iceConfig.ServerTransportPolicy(),
 				}
 
 				var err error

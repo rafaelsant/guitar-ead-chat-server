@@ -40,6 +40,10 @@ const defaultSTUNURL = "stun:stun.l.google.com:19302"
 //	PUBLIC_IP             public IP of this server, advertised as the SFU's host candidate
 //	                      (needed when the server sits behind 1:1 NAT, e.g. a cloud VM)
 //	ICE_UDP_PORT_MIN/MAX  restrict the SFU's UDP ports so a firewall can open a fixed range
+//	SFU_ICE_TRANSPORT_POLICY  "all" (default) or "relay": the SFU itself sends and
+//	                      receives media only through TURN. For a server with no public
+//	                      IP or open ports (home PC behind CGNAT); also keeps the
+//	                      host's own IP out of the candidates sent to clients.
 type ICEConfig struct {
 	// Cloudflare, when set, mints TURN credentials through Cloudflare's API
 	// instead of using TURN_URLS.
@@ -51,9 +55,12 @@ type ICEConfig struct {
 	TURNCredential     string
 	TURNTTL            time.Duration
 	ICETransportPolicy string
-	PublicIPs          []string
-	UDPPortMin         uint16
-	UDPPortMax         uint16
+	// SFURelayOnly makes the SFU's own peer connections gather only TURN relay
+	// candidates (SFU_ICE_TRANSPORT_POLICY=relay).
+	SFURelayOnly bool
+	PublicIPs    []string
+	UDPPortMin   uint16
+	UDPPortMax   uint16
 }
 
 // LoadICEConfig reads the ICE configuration using the given lookup function
@@ -94,6 +101,14 @@ func LoadICEConfig(getenv func(string) string) (ICEConfig, error) {
 		return cfg, fmt.Errorf("invalid ICE_TRANSPORT_POLICY %q: use \"all\" or \"relay\"", policy)
 	}
 
+	switch policy := strings.ToLower(strings.TrimSpace(getenv("SFU_ICE_TRANSPORT_POLICY"))); policy {
+	case "", "all":
+	case "relay":
+		cfg.SFURelayOnly = true
+	default:
+		return cfg, fmt.Errorf("invalid SFU_ICE_TRANSPORT_POLICY %q: use \"all\" or \"relay\"", policy)
+	}
+
 	switch provider := strings.ToLower(strings.TrimSpace(getenv("TURN_PROVIDER"))); provider {
 	case "":
 	case "cloudflare":
@@ -116,6 +131,9 @@ func LoadICEConfig(getenv func(string) string) (ICEConfig, error) {
 	}
 	if len(cfg.TURNURLs) > 0 && cfg.TURNSecret == "" && (cfg.TURNUsername == "" || cfg.TURNCredential == "") {
 		return cfg, fmt.Errorf("TURN_URLS is set but neither TURN_SECRET nor TURN_USERNAME/TURN_CREDENTIAL are")
+	}
+	if cfg.SFURelayOnly && !cfg.HasTURN() {
+		return cfg, fmt.Errorf("SFU_ICE_TRANSPORT_POLICY=relay needs TURN_URLS or TURN_PROVIDER")
 	}
 	if cfg.ICETransportPolicy == "relay" && !cfg.HasTURN() {
 		return cfg, fmt.Errorf("ICE_TRANSPORT_POLICY=relay needs TURN_URLS or TURN_PROVIDER")
@@ -191,10 +209,25 @@ func (c ICEConfig) ClientICEServers(userID string, now time.Time) []webrtc.ICESe
 }
 
 // ServerICEServers returns the ICE servers for the SFU's own peer connections.
-// The SFU only needs STUN to learn its public address: clients that cannot
-// reach it directly relay through TURN themselves, so allocating relays on the
-// server side too would just double the TURN traffic.
-func (c ICEConfig) ServerICEServers() []webrtc.ICEServer { return c.stunOnly() }
+// Normally the SFU only needs STUN to learn its public address: clients that
+// cannot reach it directly relay through TURN themselves, so allocating relays
+// on the server side too would just double the TURN traffic. With
+// SFU_ICE_TRANSPORT_POLICY=relay the server has no reachable address of its
+// own, so it gets the TURN servers too.
+func (c ICEConfig) ServerICEServers(now time.Time) []webrtc.ICEServer {
+	if c.SFURelayOnly {
+		return c.ClientICEServers("sfu", now)
+	}
+	return c.stunOnly()
+}
+
+// ServerTransportPolicy is the ICE transport policy for the SFU's own peer connections.
+func (c ICEConfig) ServerTransportPolicy() webrtc.ICETransportPolicy {
+	if c.SFURelayOnly {
+		return webrtc.ICETransportPolicyRelay
+	}
+	return webrtc.ICETransportPolicyAll
+}
 
 func (c ICEConfig) stunOnly() []webrtc.ICEServer {
 	if len(c.STUNURLs) == 0 {
@@ -234,6 +267,9 @@ func (c ICEConfig) LogSummary() {
 		log.Printf("[ICE] TURN: not configured — clients on strict networks may fail to connect")
 	}
 	log.Printf("[ICE] Client transport policy: %s", c.ICETransportPolicy)
+	if c.SFURelayOnly {
+		log.Printf("[ICE] SFU transport policy: relay (media goes through TURN only)")
+	}
 	if len(c.PublicIPs) > 0 {
 		log.Printf("[ICE] SFU public IP: %v", c.PublicIPs)
 	}

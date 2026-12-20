@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pion/webrtc/v3"
 )
 
 func envMap(m map[string]string) func(string) string {
@@ -71,7 +73,7 @@ func TestClientICEServersStaticCredentials(t *testing.T) {
 	if len(servers[0].URLs) != 2 || servers[0].Username != "guitar" || servers[0].Credential != "pw" {
 		t.Errorf("unexpected TURN entry: %+v", servers[0])
 	}
-	if got := cfg.ServerICEServers(); got != nil {
+	if got := cfg.ServerICEServers(time.Now()); got != nil {
 		t.Errorf("expected no server ICE servers with STUN disabled, got %+v", got)
 	}
 }
@@ -191,5 +193,41 @@ func TestCloudflareConfigValidation(t *testing.T) {
 	}
 	if _, err := LoadICEConfig(envMap(map[string]string{"TURN_PROVIDER": "twilio"})); err == nil {
 		t.Error("expected an error for an unknown provider")
+	}
+}
+
+func TestSFURelayOnly(t *testing.T) {
+	cfg, err := LoadICEConfig(envMap(map[string]string{
+		"TURN_URLS":                "turn:t.example.com:3478",
+		"TURN_USERNAME":            "guitar",
+		"TURN_CREDENTIAL":          "pw",
+		"SFU_ICE_TRANSPORT_POLICY": "relay",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.ServerTransportPolicy() != webrtc.ICETransportPolicyRelay {
+		t.Errorf("expected relay policy for the SFU")
+	}
+	servers := cfg.ServerICEServers(time.Now())
+	hasTURN := false
+	for _, s := range servers {
+		for _, u := range s.URLs {
+			if strings.HasPrefix(u, "turn:") && s.Username == "guitar" {
+				hasTURN = true
+			}
+		}
+	}
+	if !hasTURN {
+		t.Errorf("expected the SFU to get the TURN server, got %+v", servers)
+	}
+}
+
+func TestSFURelayOnlyNeedsTURN(t *testing.T) {
+	if _, err := LoadICEConfig(envMap(map[string]string{"SFU_ICE_TRANSPORT_POLICY": "relay"})); err == nil {
+		t.Error("expected an error without TURN configured")
+	}
+	if _, err := LoadICEConfig(envMap(map[string]string{"SFU_ICE_TRANSPORT_POLICY": "bogus"})); err == nil {
+		t.Error("expected an error for an invalid policy")
 	}
 }

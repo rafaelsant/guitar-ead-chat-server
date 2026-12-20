@@ -9,6 +9,9 @@ import (
 	"os"
 )
 
+// version is set at build time (-ldflags "-X main.version=<commit>").
+var version = "dev"
+
 func main() {
 	// 1. Command Line Flags
 	port := flag.String("port", "8080", "Port to run the signaling and media server on")
@@ -16,7 +19,7 @@ func main() {
 	firebaseCreds := flag.String("firebase-credentials", "", "Path to the Firebase Service Account JSON credentials file")
 	flag.Parse()
 
-	log.Printf("[Server] Starting server on port %s...", *port)
+	log.Printf("[Server] Starting server %s on port %s...", version, *port)
 	log.Printf("[Server] Development mode authentication bypass: %t", *useDevMode)
 
 	// 2. Load STUN/TURN settings and initialize the WebRTC SFU media engine
@@ -54,6 +57,16 @@ func main() {
 		log.Printf("[Server] WARNING: room access checks unavailable (%v). Only dev-token logins can join calls.", err)
 	} else {
 		log.Println("[Server] Room access checks enabled (Firestore).")
+	}
+
+	// Let the web app find this server when its public URL changes
+	// (Cloudflare quick tunnel on a phone or home PC).
+	if wsURL := os.Getenv("PUBLIC_WS_URL"); wsURL != "" {
+		if err := auth.PublishServerURL(ctx, wsURL); err != nil {
+			log.Printf("[Server] WARNING: could not publish server URL: %v", err)
+		} else {
+			log.Printf("[Server] Published server URL %s to Firestore config/server", wsURL)
+		}
 	}
 
 	// 5. Create Signaling Server
