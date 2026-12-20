@@ -22,10 +22,11 @@ type SignalingServer struct {
 	auth      TokenVerifier
 	access    RoomAccessChecker // nil means real users can't be checked, so they are refused
 	iceConfig ICEConfig
+	keepalive Keepalive
 }
 
 func NewSignalingServer(auth TokenVerifier, access RoomAccessChecker, iceConfig ICEConfig) *SignalingServer {
-	return &SignalingServer{auth: auth, access: access, iceConfig: iceConfig}
+	return &SignalingServer{auth: auth, access: access, iceConfig: iceConfig, keepalive: DefaultKeepalive()}
 }
 
 // authorizeJoin checks that a verified user may enter the room's call and
@@ -115,6 +116,7 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 	var room *Room
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	s.keepalive.Start(ctx, conn)
 
 	defer func() {
 		if participant != nil && room != nil {
@@ -138,6 +140,8 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			log.Printf("[Signaling] Connection read error: %v", err)
 			break
 		}
+		// Any message also proves the peer is alive.
+		_ = s.keepalive.Extend(conn)
 
 		var signalMsg SignalMessage
 		if err := json.Unmarshal(messageBytes, &signalMsg); err != nil {
