@@ -1,0 +1,58 @@
+name: Release server binaries
+
+# On every push to main: test, build the server for the phone (Termux,
+# android/arm64) plus fallbacks (Linux arm64/amd64, Windows), and publish them to
+# the rolling "latest" GitHub release. The phone polls that release and
+# updates itself (deploy/termux/guitar-server.sh), so nothing has to reach
+# into the phone or the home network.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-latest
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build
+        run: |
+          mkdir dist
+          build() { # goos goarch output
+            CGO_ENABLED=0 GOOS=$1 GOARCH=$2 go build -trimpath \
+              -ldflags="-s -w -X main.version=${GITHUB_SHA::7}" -o "dist/$3" .
+          }
+          build android arm64 guitar-server-android-arm64
+          build linux   arm64 guitar-server-linux-arm64
+          build linux   amd64 guitar-server-linux-amd64
+          build windows amd64 guitar-server-windows-amd64.exe
+          cp deploy/termux/guitar-server.sh dist/
+          cd dist && sha256sum * > SHA256SUMS
+
+      - name: Publish to the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f latest
+          git push -f origin latest
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --title "Latest build" --notes "Rolling build of main." --prerelease
+          fi
+          gh release edit latest --notes "Rolling build of main at ${GITHUB_SHA::7}."
+          gh release upload latest dist/* --clobber
