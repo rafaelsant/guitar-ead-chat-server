@@ -8,6 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pion/ice/v2"
+	"github.com/pion/transport/v2"
+	"github.com/pion/transport/v2/stdnet"
 	"github.com/pion/webrtc/v3"
 )
 
@@ -207,6 +210,12 @@ func (c ICEConfig) stunOnly() []webrtc.ICEServer {
 
 // ApplyToSettingEngine configures the SFU's ICE agent (public IP, port range).
 func (c ICEConfig) ApplyToSettingEngine(se *webrtc.SettingEngine) error {
+	if n, ok := iceNet(stdnet.NewNet); ok {
+		se.SetNet(n)
+		// mDNS needs the interface list too; it only hides LAN IPs, which a
+		// server never needs to do.
+		se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	}
 	if len(c.PublicIPs) > 0 {
 		se.SetNAT1To1IPs(c.PublicIPs, webrtc.ICECandidateTypeHost)
 	}
@@ -236,4 +245,19 @@ func (c ICEConfig) LogSummary() {
 	if c.UDPPortMin != 0 {
 		log.Printf("[ICE] SFU UDP port range: %d-%d", c.UDPPortMin, c.UDPPortMax)
 	}
+}
+
+// iceNet works around Android 11+, where apps (e.g. Termux on a phone) may not
+// list network interfaces ("route ip+net: netlinkrib: permission denied").
+// Pion lists them when it creates every peer connection, so without this the
+// SFU cannot answer any offer there. When listing fails it returns a network
+// with no interfaces: no host candidates, but TURN relay candidates (what a
+// server behind CGNAT uses anyway) still work. ok is false when the standard
+// network works and nothing needs changing.
+func iceNet(newNet func() (*stdnet.Net, error)) (transport.Net, bool) {
+	if _, err := newNet(); err != nil {
+		log.Printf("[ICE] Cannot list network interfaces (%v); using TURN relay candidates only", err)
+		return &stdnet.Net{}, true
+	}
+	return nil, false
 }
