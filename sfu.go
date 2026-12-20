@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"sync"
@@ -71,9 +72,35 @@ var (
 	webrtcAPI *webrtc.API
 )
 
+// opusFmtp asks for instrument-quality lesson audio: stereo, 128 kbps
+// average and in-band FEC. It must match the Flutter client's tuneOpusSdp
+// so Pion's fmtp matching pairs the codecs exactly.
+const opusFmtp = "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000"
+
+// registerCodecs registers stereo high-bitrate Opus first, then Pion's
+// defaults. RegisterDefaultCodecs skips payload types already registered,
+// so the tuned Opus entry wins.
+func registerCodecs(m *webrtc.MediaEngine) error {
+	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeOpus,
+			ClockRate:   48000,
+			Channels:    2,
+			SDPFmtpLine: opusFmtp,
+		},
+		PayloadType: 111,
+	}, webrtc.RTPCodecTypeAudio); err != nil {
+		return fmt.Errorf("register opus: %w", err)
+	}
+	if err := m.RegisterDefaultCodecs(); err != nil {
+		return fmt.Errorf("register default codecs: %w", err)
+	}
+	return nil
+}
+
 func initWebRTC() {
 	m := &webrtc.MediaEngine{}
-	if err := m.RegisterDefaultCodecs(); err != nil {
+	if err := registerCodecs(m); err != nil {
 		panic(err)
 	}
 
