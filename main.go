@@ -19,8 +19,15 @@ func main() {
 	log.Printf("[Server] Starting server on port %s...", *port)
 	log.Printf("[Server] Development mode authentication bypass: %t", *useDevMode)
 
-	// 2. Initialize WebRTC SFU Media Engine
-	initWebRTC()
+	// 2. Load STUN/TURN settings and initialize the WebRTC SFU media engine
+	iceConfig, err := LoadICEConfig(os.Getenv)
+	if err != nil {
+		log.Fatalf("[Server] Invalid ICE configuration: %v", err)
+	}
+	iceConfig.LogSummary()
+	if err := initWebRTC(iceConfig); err != nil {
+		log.Fatalf("[Server] Failed to initialize WebRTC: %v", err)
+	}
 
 	// 3. Initialize Authenticator
 	ctx := context.Background()
@@ -50,7 +57,7 @@ func main() {
 	}
 
 	// 5. Create Signaling Server
-	signalServer := NewSignalingServer(auth, access)
+	signalServer := NewSignalingServer(auth, access, iceConfig)
 
 	// 6. Register HTTP Handlers
 	http.HandleFunc("/ws", signalServer.HandleConnection)

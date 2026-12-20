@@ -26,7 +26,7 @@ func (f *fakeAccess) CheckRoomAccess(ctx context.Context, roomID, uid string) (*
 
 func TestAuthorizeJoinRealUserUsesFirestorePolicy(t *testing.T) {
 	access := &fakeAccess{policy: &RoomPolicy{CallType: "p2p", MaxParticipants: 2, TimeLimitMinutes: 120}}
-	s := NewSignalingServer(nil, access)
+	s := NewSignalingServer(nil, access, ICEConfig{})
 
 	// The client asks for a bigger room than the teacher set up; the server ignores that.
 	policy, err := s.authorizeJoin(context.Background(), &UserProfile{UID: "student"},
@@ -43,7 +43,7 @@ func TestAuthorizeJoinRealUserUsesFirestorePolicy(t *testing.T) {
 }
 
 func TestAuthorizeJoinRefusesUnapprovedUser(t *testing.T) {
-	s := NewSignalingServer(nil, &fakeAccess{err: ErrNotAllowed})
+	s := NewSignalingServer(nil, &fakeAccess{err: ErrNotAllowed}, ICEConfig{})
 	_, err := s.authorizeJoin(context.Background(), &UserProfile{UID: "stranger"}, JoinPayload{RoomID: "lesson"})
 	if !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("expected ErrNotAllowed, got %v", err)
@@ -54,7 +54,7 @@ func TestAuthorizeJoinRefusesUnapprovedUser(t *testing.T) {
 }
 
 func TestAuthorizeJoinFailsClosedWithoutChecker(t *testing.T) {
-	s := NewSignalingServer(nil, nil)
+	s := NewSignalingServer(nil, nil, ICEConfig{})
 	_, err := s.authorizeJoin(context.Background(), &UserProfile{UID: "student"}, JoinPayload{RoomID: "lesson"})
 	if !errors.Is(err, ErrAccessCheckUnavailable) {
 		t.Fatalf("expected ErrAccessCheckUnavailable, got %v", err)
@@ -62,7 +62,7 @@ func TestAuthorizeJoinFailsClosedWithoutChecker(t *testing.T) {
 }
 
 func TestAuthorizeJoinHidesInternalErrors(t *testing.T) {
-	s := NewSignalingServer(nil, &fakeAccess{err: errors.New("firestore: deadline exceeded")})
+	s := NewSignalingServer(nil, &fakeAccess{err: errors.New("firestore: deadline exceeded")}, ICEConfig{})
 	_, err := s.authorizeJoin(context.Background(), &UserProfile{UID: "student"}, JoinPayload{RoomID: "lesson"})
 	if err == nil {
 		t.Fatal("expected an error")
@@ -74,7 +74,7 @@ func TestAuthorizeJoinHidesInternalErrors(t *testing.T) {
 
 func TestAuthorizeJoinDevUserSkipsFirestore(t *testing.T) {
 	access := &fakeAccess{err: ErrNotAllowed}
-	s := NewSignalingServer(nil, access)
+	s := NewSignalingServer(nil, access, ICEConfig{})
 	policy, err := s.authorizeJoin(context.Background(), &UserProfile{UID: "dev", IsDevUser: true},
 		JoinPayload{RoomID: "lesson", CallType: "sfu", MaxParticipants: 4})
 	if err != nil {
@@ -117,7 +117,7 @@ func dialAndJoin(t *testing.T, s *SignalingServer, join JoinPayload) SignalMessa
 }
 
 func TestJoinOverWebSocketDevMode(t *testing.T) {
-	s := NewSignalingServer(&Authenticator{useDevMode: true}, nil)
+	s := NewSignalingServer(&Authenticator{useDevMode: true}, nil, ICEConfig{})
 	reply := dialAndJoin(t, s, JoinPayload{RoomID: "ws-dev-room", Token: "dev-token-teacher", CallType: "p2p", MaxParticipants: 2})
 	if reply.Type != "joined" {
 		t.Fatalf("expected joined, got %s: %s", reply.Type, reply.Payload)
@@ -125,7 +125,7 @@ func TestJoinOverWebSocketDevMode(t *testing.T) {
 }
 
 func TestJoinOverWebSocketRefusesDevTokenInProduction(t *testing.T) {
-	s := NewSignalingServer(&Authenticator{useDevMode: false}, &fakeAccess{err: ErrNotAllowed})
+	s := NewSignalingServer(&Authenticator{useDevMode: false}, &fakeAccess{err: ErrNotAllowed}, ICEConfig{})
 	reply := dialAndJoin(t, s, JoinPayload{RoomID: "ws-prod-room", Token: "dev-token-teacher", CallType: "p2p"})
 	if reply.Type != "error" {
 		t.Fatalf("expected error, got %s: %s", reply.Type, reply.Payload)

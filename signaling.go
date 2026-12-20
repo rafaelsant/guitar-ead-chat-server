@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v3"
@@ -18,12 +19,13 @@ var upgrader = websocket.Upgrader{
 }
 
 type SignalingServer struct {
-	auth   *Authenticator
-	access RoomAccessChecker // nil means real users can't be checked, so they are refused
+	auth      *Authenticator
+	access    RoomAccessChecker // nil means real users can't be checked, so they are refused
+	iceConfig ICEConfig
 }
 
-func NewSignalingServer(auth *Authenticator, access RoomAccessChecker) *SignalingServer {
-	return &SignalingServer{auth: auth, access: access}
+func NewSignalingServer(auth *Authenticator, access RoomAccessChecker, iceConfig ICEConfig) *SignalingServer {
+	return &SignalingServer{auth: auth, access: access, iceConfig: iceConfig}
 }
 
 // authorizeJoin checks that a verified user may enter the room's call and
@@ -58,6 +60,44 @@ func joinErrorMessage(err error) string {
 		return "Forbidden: you are not approved for this room"
 	default:
 		return "Could not verify room access"
+	}
+}
+
+// clientICEServer is the browser RTCIceServer shape sent in the `joined` message.
+type clientICEServer struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}
+
+// JoinedPayload is sent to a client after a successful join. IceServers and
+// IceTransportPolicy tell the client which STUN/TURN servers to use for its
+// peer connection (SFU and P2P alike).
+type JoinedPayload struct {
+	Status             string            `json:"status"`
+	UserID             string            `json:"userId"`
+	CallType           string            `json:"callType"`
+	IceServers         []clientICEServer `json:"iceServers"`
+	IceTransportPolicy string            `json:"iceTransportPolicy"`
+}
+
+func (s *SignalingServer) joinedPayload(userID, callType string, now time.Time) JoinedPayload {
+	servers := s.iceConfig.ClientICEServers(userID, now)
+	out := make([]clientICEServer, 0, len(servers))
+	for _, srv := range servers {
+		cred, _ := srv.Credential.(string)
+		out = append(out, clientICEServer{URLs: srv.URLs, Username: srv.Username, Credential: cred})
+	}
+	policy := s.iceConfig.ICETransportPolicy
+	if policy == "" {
+		policy = "all"
+	}
+	return JoinedPayload{
+		Status:             "success",
+		UserID:             userID,
+		CallType:           callType,
+		IceServers:         out,
+		IceTransportPolicy: policy,
 	}
 }
 
@@ -159,11 +199,7 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			var peerConnection *webrtc.PeerConnection
 			if room.CallType == "sfu" {
 				config := webrtc.Configuration{
-					ICEServers: []webrtc.ICEServer{
-						{
-							URLs: []string{"stun:stun.l.google.com:19302"},
-						},
-					},
+					ICEServers: s.iceConfig.ServerICEServers(),
 				}
 
 				var err error
@@ -174,15 +210,7 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				}
 			}
 
-			participant = &Participant{
-				ID:             userProfile.UID,
-				Username:       username,
-				Room:           room,
-				Conn:           conn,
-				PeerConnection: peerConnection,
-				OutputTracks:   make(map[string]*webrtc.TrackLocalStaticRTP),
-				InputSenders:   make(map[string]*webrtc.RTPSender),
-			}
+			participant = NewParticipant(userProfile.UID, username, room, conn, peerConnection)
 
 			// Add participant to the room
 			room.AddParticipant(participant)
@@ -214,6 +242,11 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 
 				peerConnection.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
 					log.Printf("[WebRTC] Peer connection state changed to: %s for user: %s", s.String(), participant.ID)
+					if s == webrtc.PeerConnectionStateConnected {
+						// The new participant can now receive media: ask every
+						// publisher for a keyframe so video starts immediately.
+						room.RequestKeyframesForSubscriber(participant)
+					}
 					if s == webrtc.PeerConnectionStateFailed || s == webrtc.PeerConnectionStateClosed {
 						cancel()
 					}
@@ -221,11 +254,7 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			}
 
 			// 5. Send success join event to the client
-			successBytes, _ := json.Marshal(map[string]string{
-				"status":   "success",
-				"userId":   userProfile.UID,
-				"callType": room.CallType,
-			})
+			successBytes, _ := json.Marshal(s.joinedPayload(userProfile.UID, room.CallType, time.Now()))
 			participant.Send(SignalMessage{
 				Type:    "joined",
 				Payload: successBytes,
@@ -289,32 +318,10 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 
-			err := participant.PeerConnection.SetRemoteDescription(webrtc.SessionDescription{
-				Type: webrtc.SDPTypeOffer,
-				SDP:  sdpPayload.SDP,
-			})
-			if err != nil {
-				log.Printf("[Signaling] Failed to set remote description (Offer): %v", err)
+			if _, err := participant.HandleOffer(sdpPayload.SDP); err != nil {
+				log.Printf("[Signaling] Failed to handle offer from %s: %v", participant.ID, err)
 				continue
 			}
-
-			answer, err := participant.PeerConnection.CreateAnswer(nil)
-			if err != nil {
-				log.Printf("[Signaling] Failed to create answer: %v", err)
-				continue
-			}
-
-			err = participant.PeerConnection.SetLocalDescription(answer)
-			if err != nil {
-				log.Printf("[Signaling] Failed to set local description: %v", err)
-				continue
-			}
-
-			answerBytes, _ := json.Marshal(SDPPayload{SDP: answer.SDP})
-			participant.Send(SignalMessage{
-				Type:    "answer",
-				Payload: answerBytes,
-			})
 			log.Printf("[Signaling] Generated and sent SDP Answer to user: %s", participant.ID)
 
 		case "answer":
@@ -360,15 +367,14 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 
-			err := participant.PeerConnection.SetRemoteDescription(webrtc.SessionDescription{
-				Type: webrtc.SDPTypeAnswer,
-				SDP:  sdpPayload.SDP,
-			})
-			if err != nil {
-				log.Printf("[Signaling] Failed to set remote description (Answer): %v", err)
+			if err := participant.HandleAnswer(sdpPayload.SDP); err != nil {
+				log.Printf("[Signaling] Failed to handle answer from %s: %v", participant.ID, err)
 				continue
 			}
 			log.Printf("[Signaling] Remote Answer description set for user: %s", participant.ID)
+			// Renegotiation finished, so newly added tracks are flowing to this
+			// participant: get a keyframe for them.
+			room.RequestKeyframesForSubscriber(participant)
 
 		case "candidate":
 			if participant == nil {

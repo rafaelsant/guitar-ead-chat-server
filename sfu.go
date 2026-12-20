@@ -10,8 +10,15 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v3"
 )
+
+// keyframeRequestInterval caps how often the SFU asks a publisher for a new
+// keyframe on the same track, so several subscribers asking at once (or a
+// lossy link) don't make the publisher send keyframes back to back.
+const keyframeRequestInterval = 500 * time.Millisecond
 
 type SignalMessage struct {
 	Type    string          `json:"type"`
@@ -51,7 +58,37 @@ type Participant struct {
 	PeerConnection *webrtc.PeerConnection
 	OutputTracks   map[string]*webrtc.TrackLocalStaticRTP // Tracks this participant publishes
 	InputSenders   map[string]*webrtc.RTPSender           // Senders to receive others' tracks
-	mu             sync.Mutex
+	// RemoteTracks are the incoming tracks this participant publishes, keyed by
+	// track ID. Their SSRCs are the target of keyframe requests (PLI).
+	RemoteTracks map[string]*webrtc.TrackRemote
+	// lastKeyframeRequest throttles PLIs per published track.
+	lastKeyframeRequest map[string]time.Time
+	// initialNegotiationDone is set once the client's first offer is answered;
+	// the SFU never sends its own offer before that.
+	initialNegotiationDone bool
+	// pendingRenegotiation records that tracks changed while a negotiation
+	// was in flight, so another offer must follow once it completes.
+	pendingRenegotiation bool
+	mu                   sync.Mutex
+	// sendMu serializes WebSocket writes. It is separate from mu because
+	// methods that hold mu (Renegotiate, AddTrack, SubscribeToExistingTracks)
+	// also send messages; sharing one non-reentrant mutex deadlocked them.
+	sendMu sync.Mutex
+}
+
+// NewParticipant creates a participant with all maps initialized.
+func NewParticipant(id, username string, room *Room, conn *websocket.Conn, pc *webrtc.PeerConnection) *Participant {
+	return &Participant{
+		ID:                  id,
+		Username:            username,
+		Room:                room,
+		Conn:                conn,
+		PeerConnection:      pc,
+		OutputTracks:        make(map[string]*webrtc.TrackLocalStaticRTP),
+		InputSenders:        make(map[string]*webrtc.RTPSender),
+		RemoteTracks:        make(map[string]*webrtc.TrackRemote),
+		lastKeyframeRequest: make(map[string]time.Time),
+	}
 }
 
 type Room struct {
@@ -98,18 +135,32 @@ func registerCodecs(m *webrtc.MediaEngine) error {
 	return nil
 }
 
-func initWebRTC() {
+func initWebRTC(iceConfig ICEConfig) error {
 	m := &webrtc.MediaEngine{}
 	if err := registerCodecs(m); err != nil {
-		panic(err)
+		return err
+	}
+
+	// Default interceptors add NACK (retransmission of lost packets), RTCP
+	// sender/receiver reports and TWCC. Without them the SFU sends no RTCP
+	// feedback at all, so lost video packets are never recovered.
+	ir := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(m, ir); err != nil {
+		return fmt.Errorf("registering interceptors: %w", err)
 	}
 
 	settingEngine := webrtc.SettingEngine{}
+	if err := iceConfig.ApplyToSettingEngine(&settingEngine); err != nil {
+		return err
+	}
+
 	webrtcAPI = webrtc.NewAPI(
 		webrtc.WithMediaEngine(m),
+		webrtc.WithInterceptorRegistry(ir),
 		webrtc.WithSettingEngine(settingEngine),
 	)
-	log.Println("WebRTC API Initialized successfully.")
+	log.Println("[WebRTC] API initialized.")
+	return nil
 }
 
 func GetOrCreateRoom(id string, callType string, maxParticipants int, timeLimitMinutes int) *Room {
@@ -174,13 +225,13 @@ func (r *Room) CloseRoom(reason string) {
 	data, _ := json.Marshal(msg)
 
 	for _, p := range r.Participants {
-		p.mu.Lock()
+		p.sendMu.Lock()
 		_ = p.Conn.WriteMessage(websocket.TextMessage, data)
 		_ = p.Conn.Close()
+		p.sendMu.Unlock()
 		if p.PeerConnection != nil {
 			_ = p.PeerConnection.Close()
 		}
-		p.mu.Unlock()
 	}
 
 	r.Participants = make(map[string]*Participant)
@@ -241,9 +292,9 @@ func (r *Room) Broadcast(msg SignalMessage, excludeUserID string) {
 		if p.ID == excludeUserID {
 			continue
 		}
-		p.mu.Lock()
+		p.sendMu.Lock()
 		err := p.Conn.WriteMessage(websocket.TextMessage, data)
-		p.mu.Unlock()
+		p.sendMu.Unlock()
 		if err != nil {
 			log.Printf("[SFU] Failed to send broadcast message to participant %s: %v", p.ID, err)
 		}
@@ -251,23 +302,37 @@ func (r *Room) Broadcast(msg SignalMessage, excludeUserID string) {
 }
 
 func (p *Participant) Send(msg SignalMessage) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	data, err := json.Marshal(msg)
 	if err != nil {
 		log.Printf("[SFU] Error encoding message for %s: %v", p.ID, err)
 		return
 	}
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
 	_ = p.Conn.WriteMessage(websocket.TextMessage, data)
 }
 
+// Renegotiate sends the participant a new offer so it starts receiving tracks
+// added since the last negotiation. If a negotiation is already in flight (the
+// client's first offer has not been answered yet, or the client has not
+// answered our previous offer), the renegotiation is queued and runs as soon
+// as the signaling state is stable again. Sending an offer mid-negotiation
+// causes glare and the client drops it, leaving the newcomer with no video.
 func (p *Participant) Renegotiate() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.renegotiateLocked()
+}
 
+func (p *Participant) renegotiateLocked() {
 	if p.PeerConnection == nil {
 		return
 	}
+	if !p.initialNegotiationDone || p.PeerConnection.SignalingState() != webrtc.SignalingStateStable {
+		p.pendingRenegotiation = true
+		return
+	}
+	p.pendingRenegotiation = false
 
 	offer, err := p.PeerConnection.CreateOffer(nil)
 	if err != nil {
@@ -287,6 +352,53 @@ func (p *Participant) Renegotiate() {
 		Payload: payloadBytes,
 	})
 	log.Printf("[SFU] Sent renegotiation Offer to participant %s", p.ID)
+}
+
+// HandleOffer applies an offer from the client and returns the SFU's answer.
+// If the SFU had its own offer outstanding (both sides offered at once), the
+// SFU's offer is rolled back, the client's wins, and the SFU re-offers after.
+func (p *Participant) HandleOffer(sdp string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pc := p.PeerConnection
+
+	if pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
+		if err := pc.SetLocalDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeRollback}); err != nil {
+			return "", fmt.Errorf("rolling back SFU offer: %w", err)
+		}
+		p.pendingRenegotiation = true
+	}
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}); err != nil {
+		return "", fmt.Errorf("setting remote offer: %w", err)
+	}
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		return "", fmt.Errorf("creating answer: %w", err)
+	}
+	if err := pc.SetLocalDescription(answer); err != nil {
+		return "", fmt.Errorf("setting local answer: %w", err)
+	}
+
+	answerBytes, _ := json.Marshal(SDPPayload{SDP: answer.SDP})
+	p.Send(SignalMessage{Type: "answer", Payload: answerBytes})
+	p.initialNegotiationDone = true
+	if p.pendingRenegotiation {
+		p.renegotiateLocked()
+	}
+	return answer.SDP, nil
+}
+
+// HandleAnswer applies the client's answer to an SFU renegotiation offer.
+func (p *Participant) HandleAnswer(sdp string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.PeerConnection.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}); err != nil {
+		return fmt.Errorf("setting remote answer: %w", err)
+	}
+	if p.pendingRenegotiation {
+		p.renegotiateLocked()
+	}
+	return nil
 }
 
 func (r *Room) AddTrack(track *webrtc.TrackLocalStaticRTP, ownerID string) {
@@ -339,6 +451,7 @@ func (r *Room) AddTrack(track *webrtc.TrackLocalStaticRTP, ownerID string) {
 			}
 			p.InputSenders[track.ID()] = sender
 			p.mu.Unlock()
+			go r.forwardRTCP(sender, track.ID())
 
 			// Trigger renegotiation
 			p.Renegotiate()
@@ -384,6 +497,7 @@ func (r *Room) SubscribeToExistingTracks(p *Participant) {
 		}
 		p.InputSenders[trackID] = sender
 		p.mu.Unlock()
+		go r.forwardRTCP(sender, trackID)
 
 		renegotiateNeeded = true
 	}
@@ -407,6 +521,7 @@ func (p *Participant) StartForwarding(remoteTrack *webrtc.TrackRemote) {
 
 	p.mu.Lock()
 	p.OutputTracks[remoteTrack.ID()] = localTrack
+	p.RemoteTracks[remoteTrack.ID()] = remoteTrack
 	p.mu.Unlock()
 
 	// Broadcast this new track to everyone else in the room
@@ -432,5 +547,77 @@ func (p *Participant) StartForwarding(remoteTrack *webrtc.TrackRemote) {
 			}
 			break
 		}
+	}
+}
+
+// forwardRTCP reads RTCP that a subscriber sends back for one forwarded track.
+// Reading is required for the NACK interceptor to work, and keyframe requests
+// (PLI/FIR) are passed on to the publisher: a subscriber's decoder can only
+// start (or recover after loss) on a keyframe, and browsers otherwise send one
+// only every few seconds or minutes.
+func (r *Room) forwardRTCP(sender *webrtc.RTPSender, trackID string) {
+	for {
+		packets, _, err := sender.ReadRTCP()
+		if err != nil {
+			return // sender stopped or peer connection closed
+		}
+		for _, pkt := range packets {
+			switch pkt.(type) {
+			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+				r.RequestKeyframe(trackID)
+			}
+		}
+	}
+}
+
+// RequestKeyframe asks the publisher of trackID to send a new keyframe.
+// It returns true if a PLI was sent.
+func (r *Room) RequestKeyframe(trackID string) bool {
+	r.mu.RLock()
+	owner := r.Participants[r.TrackOwner[trackID]]
+	r.mu.RUnlock()
+	if owner == nil {
+		return false
+	}
+	return owner.requestKeyframe(trackID, time.Now())
+}
+
+func (p *Participant) requestKeyframe(trackID string, now time.Time) bool {
+	p.mu.Lock()
+	remote := p.RemoteTracks[trackID]
+	pc := p.PeerConnection
+	if remote == nil || pc == nil || remote.Kind() != webrtc.RTPCodecTypeVideo {
+		p.mu.Unlock()
+		return false
+	}
+	if last, ok := p.lastKeyframeRequest[trackID]; ok && now.Sub(last) < keyframeRequestInterval {
+		p.mu.Unlock()
+		return false
+	}
+	p.lastKeyframeRequest[trackID] = now
+	p.mu.Unlock()
+
+	err := pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(remote.SSRC())}})
+	if err != nil {
+		log.Printf("[SFU] Failed to send keyframe request for track %s to %s: %v", trackID, p.ID, err)
+		return false
+	}
+	log.Printf("[SFU] Requested keyframe for track %s from %s", trackID, p.ID)
+	return true
+}
+
+// RequestKeyframesForSubscriber asks the publishers of every track p receives
+// for a keyframe, so a participant who just joined (or just finished
+// renegotiating) sees video right away instead of a black tile.
+func (r *Room) RequestKeyframesForSubscriber(p *Participant) {
+	p.mu.Lock()
+	trackIDs := make([]string, 0, len(p.InputSenders))
+	for id := range p.InputSenders {
+		trackIDs = append(trackIDs, id)
+	}
+	p.mu.Unlock()
+
+	for _, id := range trackIDs {
+		r.RequestKeyframe(id)
 	}
 }
