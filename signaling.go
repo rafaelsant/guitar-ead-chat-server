@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 
@@ -17,11 +18,47 @@ var upgrader = websocket.Upgrader{
 }
 
 type SignalingServer struct {
-	auth *Authenticator
+	auth   *Authenticator
+	access RoomAccessChecker // nil means real users can't be checked, so they are refused
 }
 
-func NewSignalingServer(auth *Authenticator) *SignalingServer {
-	return &SignalingServer{auth: auth}
+func NewSignalingServer(auth *Authenticator, access RoomAccessChecker) *SignalingServer {
+	return &SignalingServer{auth: auth, access: access}
+}
+
+// authorizeJoin checks that a verified user may enter the room's call and
+// returns the call type and limits to create the room with. Dev-token users
+// skip the Firestore check and keep the client-supplied values.
+func (s *SignalingServer) authorizeJoin(ctx context.Context, user *UserProfile, join JoinPayload) (*RoomPolicy, error) {
+	if user.IsDevUser {
+		if join.RoomID == "" {
+			return nil, ErrInvalidRoomID
+		}
+		return &RoomPolicy{
+			CallType:         join.CallType,
+			MaxParticipants:  join.MaxParticipants,
+			TimeLimitMinutes: join.TimeLimitMinutes,
+		}, nil
+	}
+	if s.access == nil {
+		return nil, ErrAccessCheckUnavailable
+	}
+	return s.access.CheckRoomAccess(ctx, join.RoomID, user.UID)
+}
+
+// joinErrorMessage maps an access error to the text sent to the client,
+// without leaking internal details such as Firestore errors.
+func joinErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, ErrInvalidRoomID):
+		return "Invalid room"
+	case errors.Is(err, ErrRoomNotFound):
+		return "Room not found"
+	case errors.Is(err, ErrNotAllowed):
+		return "Forbidden: you are not approved for this room"
+	default:
+		return "Could not verify room access"
+	}
 }
 
 func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +79,7 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 	defer func() {
 		if participant != nil && room != nil {
 			room.RemoveParticipant(participant.ID)
-			
+
 			// Broadcast that the user has left
 			leaveMsg, _ := json.Marshal(map[string]string{
 				"userId": participant.ID,
@@ -95,8 +132,17 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 
 			log.Printf("[Signaling] Auth successful for user: %s (UID: %s)", username, userProfile.UID)
 
-			// 2. Get or create room with metadata
-			room = GetOrCreateRoom(joinPayload.RoomID, joinPayload.CallType, joinPayload.MaxParticipants, joinPayload.TimeLimitMinutes)
+			// 2. Check the user is the host or an approved guest of this room
+			policy, err := s.authorizeJoin(ctx, userProfile, joinPayload)
+			if err != nil {
+				log.Printf("[Signaling] Join refused for UID %s in room %q: %v", userProfile.UID, joinPayload.RoomID, err)
+				errMsg, _ := json.Marshal(map[string]string{"error": joinErrorMessage(err)})
+				_ = conn.WriteJSON(SignalMessage{Type: "error", Payload: errMsg})
+				return
+			}
+
+			// 3. Get or create room with the server-trusted metadata
+			room = GetOrCreateRoom(joinPayload.RoomID, policy.CallType, policy.MaxParticipants, policy.TimeLimitMinutes)
 
 			// Enforce Participant Count Limit
 			room.mu.Lock()
@@ -109,7 +155,7 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			}
 			room.mu.Unlock()
 
-			// 3. Create WebRTC Peer Connection (SFU Only)
+			// 4. Create WebRTC Peer Connection (SFU Only)
 			var peerConnection *webrtc.PeerConnection
 			if room.CallType == "sfu" {
 				config := webrtc.Configuration{
@@ -157,9 +203,9 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				})
 
 				peerConnection.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-					log.Printf("[WebRTC] Received remote track: ID=%s, StreamID=%s, Kind=%s from User=%s", 
+					log.Printf("[WebRTC] Received remote track: ID=%s, StreamID=%s, Kind=%s from User=%s",
 						track.ID(), track.StreamID(), track.Kind(), participant.ID)
-					
+
 					// Forward both Audio and Video tracks for SFU
 					if track.Kind() == webrtc.RTPCodecTypeAudio || track.Kind() == webrtc.RTPCodecTypeVideo {
 						go participant.StartForwarding(track)
@@ -174,7 +220,7 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 				})
 			}
 
-			// 4. Send success join event to the client
+			// 5. Send success join event to the client
 			successBytes, _ := json.Marshal(map[string]string{
 				"status":   "success",
 				"userId":   userProfile.UID,
@@ -186,7 +232,7 @@ func (s *SignalingServer) HandleConnection(w http.ResponseWriter, r *http.Reques
 			})
 
 			if room.CallType == "sfu" {
-				// 5. Subscribe to existing tracks in the room (SFU Only)
+				// 6. Subscribe to existing tracks in the room (SFU Only)
 				room.SubscribeToExistingTracks(participant)
 			}
 
