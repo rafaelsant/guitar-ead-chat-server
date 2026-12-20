@@ -117,7 +117,7 @@ func dialAndJoin(t *testing.T, s *SignalingServer, join JoinPayload) SignalMessa
 }
 
 func TestJoinOverWebSocketDevMode(t *testing.T) {
-	s := NewSignalingServer(&Authenticator{useDevMode: true}, nil, ICEConfig{})
+	s := NewSignalingServer(NewDevTokenVerifier(true, nil), nil, ICEConfig{})
 	reply := dialAndJoin(t, s, JoinPayload{RoomID: "ws-dev-room", Token: "dev-token-teacher", CallType: "p2p", MaxParticipants: 2})
 	if reply.Type != "joined" {
 		t.Fatalf("expected joined, got %s: %s", reply.Type, reply.Payload)
@@ -125,7 +125,7 @@ func TestJoinOverWebSocketDevMode(t *testing.T) {
 }
 
 func TestJoinOverWebSocketRefusesDevTokenInProduction(t *testing.T) {
-	s := NewSignalingServer(&Authenticator{useDevMode: false}, &fakeAccess{err: ErrNotAllowed}, ICEConfig{})
+	s := NewSignalingServer(NewDevTokenVerifier(false, nil), &fakeAccess{err: ErrNotAllowed}, ICEConfig{})
 	reply := dialAndJoin(t, s, JoinPayload{RoomID: "ws-prod-room", Token: "dev-token-teacher", CallType: "p2p"})
 	if reply.Type != "error" {
 		t.Fatalf("expected error, got %s: %s", reply.Type, reply.Payload)
