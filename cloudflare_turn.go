@@ -48,8 +48,9 @@ func NewCloudflareTURN(keyID, apiToken string, ttl time.Duration) *CloudflareTUR
 	}
 }
 
-// ICEServers returns cached credentials, fetching new ones when needed.
-func (c *CloudflareTURN) ICEServers(now time.Time) ([]webrtc.ICEServer, error) {
+// ICEServers returns cached credentials, fetching new ones when needed. The
+// credential is shared, so userID is not used.
+func (c *CloudflareTURN) ICEServers(userID string, now time.Time) ([]webrtc.ICEServer, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.cached != nil && now.Before(c.refreshAt) {
@@ -62,6 +63,10 @@ func (c *CloudflareTURN) ICEServers(now time.Time) ([]webrtc.ICEServer, error) {
 	c.cached = servers
 	c.refreshAt = now.Add(c.ttl / 2)
 	return servers, nil
+}
+
+func (c *CloudflareTURN) Describe() string {
+	return fmt.Sprintf("Cloudflare Realtime (credentials valid %v)", c.ttl)
 }
 
 func (c *CloudflareTURN) fetch() ([]webrtc.ICEServer, error) {

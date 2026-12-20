@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -161,7 +162,11 @@ func TestCloudflareTURN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	cfg.Cloudflare.baseURL = api.URL
+	cf, ok := cfg.TURN.(*CloudflareTURN)
+	if !ok {
+		t.Fatalf("expected the Cloudflare provider, got %T", cfg.TURN)
+	}
+	cf.baseURL = api.URL
 
 	now := time.Now()
 	servers := cfg.ClientICEServers("u1", now)
@@ -179,8 +184,8 @@ func TestCloudflareTURN(t *testing.T) {
 	}
 
 	// API failure falls back to STUN only.
-	cfg.Cloudflare.baseURL = api.URL + "/broken"
-	cfg.Cloudflare.cached = nil
+	cf.baseURL = api.URL + "/broken"
+	cf.cached = nil
 	servers = cfg.ClientICEServers("u4", now)
 	if len(servers) != 1 || servers[0].URLs[0] != defaultSTUNURL {
 		t.Errorf("expected STUN fallback, got %+v", servers)
@@ -229,5 +234,34 @@ func TestSFURelayOnlyNeedsTURN(t *testing.T) {
 	}
 	if _, err := LoadICEConfig(envMap(map[string]string{"SFU_ICE_TRANSPORT_POLICY": "bogus"})); err == nil {
 		t.Error("expected an error for an invalid policy")
+	}
+}
+
+// fakeTURN stands in for any relay provider.
+type fakeTURN struct{ err error }
+
+func (f fakeTURN) ICEServers(userID string, now time.Time) ([]webrtc.ICEServer, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return []webrtc.ICEServer{{URLs: []string{"turn:fake.example.com"}, Username: userID, Credential: "x"}}, nil
+}
+
+func (f fakeTURN) Describe() string { return "fake" }
+
+func TestICEConfigUsesAnyTURNProvider(t *testing.T) {
+	cfg := ICEConfig{STUNURLs: []string{defaultSTUNURL}, TURN: fakeTURN{}, SFURelayOnly: true}
+	servers := cfg.ClientICEServers("u1", time.Now())
+	if len(servers) != 1 || servers[0].Username != "u1" {
+		t.Errorf("expected the provider's servers, got %+v", servers)
+	}
+	if got := cfg.ServerICEServers(time.Now()); len(got) != 1 || got[0].Username != "sfu" {
+		t.Errorf("relay-only SFU should get the provider's servers, got %+v", got)
+	}
+
+	cfg.TURN = fakeTURN{err: errors.New("down")}
+	servers = cfg.ClientICEServers("u1", time.Now())
+	if len(servers) != 1 || servers[0].URLs[0] != defaultSTUNURL {
+		t.Errorf("expected STUN fallback when the provider fails, got %+v", servers)
 	}
 }

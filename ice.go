@@ -1,9 +1,6 @@
 package main
 
 import (
-	"crypto/hmac"
-	"crypto/sha1"
-	"encoding/base64"
 	"fmt"
 	"log"
 	"net"
@@ -45,14 +42,10 @@ const defaultSTUNURL = "stun:stun.l.google.com:19302"
 //	                      IP or open ports (home PC behind CGNAT); also keeps the
 //	                      host's own IP out of the candidates sent to clients.
 type ICEConfig struct {
-	// Cloudflare, when set, mints TURN credentials through Cloudflare's API
-	// instead of using TURN_URLS.
-	Cloudflare         *CloudflareTURN
-	STUNURLs           []string
-	TURNURLs           []string
-	TURNSecret         string
-	TURNUsername       string
-	TURNCredential     string
+	STUNURLs []string
+	// TURN supplies relay credentials (nil when no relay is configured).
+	// Adapters: CloudflareTURN (cloudflare_turn.go) and CoturnTURN (turn.go).
+	TURN               TURNProvider
 	TURNTTL            time.Duration
 	ICETransportPolicy string
 	// SFURelayOnly makes the SFU's own peer connections gather only TURN relay
@@ -67,14 +60,11 @@ type ICEConfig struct {
 // (os.Getenv in production; a map in tests).
 func LoadICEConfig(getenv func(string) string) (ICEConfig, error) {
 	cfg := ICEConfig{
-		STUNURLs:       []string{defaultSTUNURL},
-		TURNURLs:       splitList(getenv("TURN_URLS")),
-		TURNSecret:     getenv("TURN_SECRET"),
-		TURNUsername:   getenv("TURN_USERNAME"),
-		TURNCredential: getenv("TURN_CREDENTIAL"),
-		TURNTTL:        12 * time.Hour,
-		PublicIPs:      splitList(getenv("PUBLIC_IP")),
+		STUNURLs:  []string{defaultSTUNURL},
+		TURNTTL:   12 * time.Hour,
+		PublicIPs: splitList(getenv("PUBLIC_IP")),
 	}
+	turnURLs := splitList(getenv("TURN_URLS"))
 
 	if v := strings.TrimSpace(getenv("STUN_URLS")); v != "" {
 		if strings.EqualFold(v, "none") {
@@ -116,21 +106,21 @@ func LoadICEConfig(getenv func(string) string) (ICEConfig, error) {
 		if keyID == "" || token == "" {
 			return cfg, fmt.Errorf("TURN_PROVIDER=cloudflare needs CLOUDFLARE_TURN_KEY_ID and CLOUDFLARE_TURN_API_TOKEN")
 		}
-		if len(cfg.TURNURLs) > 0 {
+		if len(turnURLs) > 0 {
 			return cfg, fmt.Errorf("set either TURN_PROVIDER=cloudflare or TURN_URLS, not both")
 		}
-		cfg.Cloudflare = NewCloudflareTURN(keyID, token, cfg.TURNTTL)
+		cfg.TURN = NewCloudflareTURN(keyID, token, cfg.TURNTTL)
 	default:
 		return cfg, fmt.Errorf("invalid TURN_PROVIDER %q: use \"cloudflare\" or leave it empty", provider)
 	}
 
-	for _, u := range cfg.TURNURLs {
-		if !strings.HasPrefix(u, "turn:") && !strings.HasPrefix(u, "turns:") {
-			return cfg, fmt.Errorf("invalid TURN_URLS entry %q: must start with turn: or turns:", u)
+	if len(turnURLs) > 0 {
+		coturn, err := NewCoturnTURN(cfg.STUNURLs, turnURLs, getenv("TURN_SECRET"),
+			getenv("TURN_USERNAME"), getenv("TURN_CREDENTIAL"), cfg.TURNTTL)
+		if err != nil {
+			return cfg, err
 		}
-	}
-	if len(cfg.TURNURLs) > 0 && cfg.TURNSecret == "" && (cfg.TURNUsername == "" || cfg.TURNCredential == "") {
-		return cfg, fmt.Errorf("TURN_URLS is set but neither TURN_SECRET nor TURN_USERNAME/TURN_CREDENTIAL are")
+		cfg.TURN = coturn
 	}
 	if cfg.SFURelayOnly && !cfg.HasTURN() {
 		return cfg, fmt.Errorf("SFU_ICE_TRANSPORT_POLICY=relay needs TURN_URLS or TURN_PROVIDER")
@@ -169,42 +159,21 @@ func splitList(s string) []string {
 }
 
 // HasTURN reports whether a TURN relay is configured.
-func (c ICEConfig) HasTURN() bool { return len(c.TURNURLs) > 0 || c.Cloudflare != nil }
+func (c ICEConfig) HasTURN() bool { return c.TURN != nil }
 
-// ClientICEServers returns the ICE servers a browser should use. When
-// TURN_SECRET is set it mints a time-limited credential using the TURN REST
-// API scheme that coturn (and most hosted TURN services) understand:
-// username = "<unix expiry>:<userID>", credential = base64(HMAC-SHA1(secret, username)).
-//
-// With TURN_PROVIDER=cloudflare it asks Cloudflare for credentials (cached and
-// shared between users); if Cloudflare cannot be reached it falls back to STUN
-// only, so calls still work on ordinary networks.
+// ClientICEServers returns the ICE servers a browser should use: STUN only
+// when no relay is configured, otherwise what the TURN provider hands out.
+// If the provider fails (e.g. Cloudflare can't be reached) it falls back to
+// STUN only, so calls still work on ordinary networks.
 func (c ICEConfig) ClientICEServers(userID string, now time.Time) []webrtc.ICEServer {
-	if c.Cloudflare != nil {
-		servers, err := c.Cloudflare.ICEServers(now)
-		if err == nil {
-			return servers
-		}
-		log.Printf("[ICE] Cloudflare TURN credentials unavailable, sending STUN only: %v", err)
+	if c.TURN == nil {
 		return c.stunOnly()
 	}
-	servers := c.stunOnly()
-	if !c.HasTURN() {
-		return servers
+	servers, err := c.TURN.ICEServers(userID, now)
+	if err != nil {
+		log.Printf("[ICE] TURN credentials unavailable, sending STUN only: %v", err)
+		return c.stunOnly()
 	}
-
-	username, credential := c.TURNUsername, c.TURNCredential
-	if c.TURNSecret != "" {
-		username = fmt.Sprintf("%d:%s", now.Add(c.TURNTTL).Unix(), userID)
-		mac := hmac.New(sha1.New, []byte(c.TURNSecret))
-		mac.Write([]byte(username))
-		credential = base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	}
-	servers = append(servers, webrtc.ICEServer{
-		URLs:       c.TURNURLs,
-		Username:   username,
-		Credential: credential,
-	})
 	return servers
 }
 
@@ -251,18 +220,9 @@ func (c ICEConfig) ApplyToSettingEngine(se *webrtc.SettingEngine) error {
 
 // LogSummary prints the effective ICE configuration without secrets.
 func (c ICEConfig) LogSummary() {
-	auth := "none"
-	switch {
-	case c.TURNSecret != "":
-		auth = fmt.Sprintf("shared secret (credentials valid %v)", c.TURNTTL)
-	case c.TURNUsername != "":
-		auth = "static username/password"
-	}
 	log.Printf("[ICE] STUN: %v", c.STUNURLs)
-	if c.Cloudflare != nil {
-		log.Printf("[ICE] TURN: Cloudflare Realtime (credentials valid %v)", c.TURNTTL)
-	} else if c.HasTURN() {
-		log.Printf("[ICE] TURN: %v (auth: %s)", c.TURNURLs, auth)
+	if c.TURN != nil {
+		log.Printf("[ICE] TURN: %s", c.TURN.Describe())
 	} else {
 		log.Printf("[ICE] TURN: not configured — clients on strict networks may fail to connect")
 	}

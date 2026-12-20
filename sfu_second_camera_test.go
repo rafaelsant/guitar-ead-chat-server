@@ -239,7 +239,7 @@ func startCamTestServer(t *testing.T) *httptest.Server {
 	}
 	cfg, _ := LoadICEConfig(envMap(map[string]string{"STUN_URLS": "none"}))
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", NewSignalingServer(&Authenticator{useDevMode: true}, nil, cfg).HandleConnection)
+	mux.HandleFunc("/ws", NewSignalingServer(NewDevTokenVerifier(true, nil), nil, cfg).HandleConnection)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv

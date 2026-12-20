@@ -42,14 +42,23 @@ func main() {
 		credsPath = os.Getenv("FIREBASE_CREDENTIALS")
 	}
 
-	auth, err := NewAuthenticator(ctx, credsPath, *useDevMode)
+	// The Firebase adapters back the identity, room access and server
+	// discovery ports. Swap this block to move to another provider.
+	backend, err := NewFirebaseBackend(ctx, credsPath)
+	var identity TokenVerifier
 	if err != nil {
-		log.Fatalf("[Server] Failed to initialize Firebase Authenticator: %v", err)
+		if !*useDevMode {
+			log.Fatalf("[Server] Failed to initialize Firebase Authenticator: %v", err)
+		}
+		log.Printf("[Server] WARNING: Firebase unavailable (%v). Only dev-token logins will work.", err)
+	} else {
+		identity = backend.TokenVerifier()
 	}
+	verifier := NewDevTokenVerifier(*useDevMode, identity)
 	log.Println("[Server] Authenticator initialized successfully.")
 
 	// 4. Room membership checks (Firestore rooms/{roomId}: hostId + allowedUserIds)
-	access, err := auth.NewRoomAccessChecker(ctx)
+	access, err := backend.RoomAccessChecker(ctx)
 	if err != nil {
 		if !*useDevMode {
 			log.Fatalf("[Server] Room access checks need Firestore access: %v", err)
@@ -62,7 +71,8 @@ func main() {
 	// Let the web app find this server when its public URL changes
 	// (Cloudflare quick tunnel on a phone or home PC).
 	if wsURL := os.Getenv("PUBLIC_WS_URL"); wsURL != "" {
-		if err := auth.PublishServerURL(ctx, wsURL); err != nil {
+		publisher, _ := backend.ServerURLPublisher(ctx)
+		if err := PublishServerURL(ctx, publisher, wsURL); err != nil {
 			log.Printf("[Server] WARNING: could not publish server URL: %v", err)
 		} else {
 			log.Printf("[Server] Published server URL %s to Firestore config/server", wsURL)
@@ -70,7 +80,7 @@ func main() {
 	}
 
 	// 5. Create Signaling Server
-	signalServer := NewSignalingServer(auth, access, iceConfig)
+	signalServer := NewSignalingServer(verifier, access, iceConfig)
 
 	// 6. Register HTTP Handlers
 	http.HandleFunc("/ws", signalServer.HandleConnection)

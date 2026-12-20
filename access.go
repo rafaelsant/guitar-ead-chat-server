@@ -3,12 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
-
-	"cloud.google.com/go/firestore"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 var (
@@ -31,33 +26,10 @@ type RoomPolicy struct {
 	TimeLimitMinutes int
 }
 
-// RoomAccessChecker decides whether a verified user may join a room's call.
+// RoomAccessChecker is the room access port: it decides whether a verified
+// user may join a room's call. Adapter: FirestoreRoomAccess (firebase.go).
 type RoomAccessChecker interface {
 	CheckRoomAccess(ctx context.Context, roomID, uid string) (*RoomPolicy, error)
-}
-
-// FirestoreRoomAccess checks the rooms/{roomId} document that the Flutter
-// client writes: the host (hostId) and approved guests (allowedUserIds) may join.
-type FirestoreRoomAccess struct {
-	client *firestore.Client
-}
-
-func NewFirestoreRoomAccess(client *firestore.Client) *FirestoreRoomAccess {
-	return &FirestoreRoomAccess{client: client}
-}
-
-func (f *FirestoreRoomAccess) CheckRoomAccess(ctx context.Context, roomID, uid string) (*RoomPolicy, error) {
-	if err := validateRoomID(roomID); err != nil {
-		return nil, err
-	}
-	snap, err := f.client.Collection("rooms").Doc(roomID).Get(ctx)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			return nil, ErrRoomNotFound
-		}
-		return nil, fmt.Errorf("reading room %q from firestore: %w", roomID, err)
-	}
-	return evaluateRoomAccess(snap.Data(), uid)
 }
 
 // validateRoomID rejects IDs Firestore can't address as a single document.

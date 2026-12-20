@@ -19,12 +19,12 @@ var upgrader = websocket.Upgrader{
 }
 
 type SignalingServer struct {
-	auth      *Authenticator
+	auth      TokenVerifier
 	access    RoomAccessChecker // nil means real users can't be checked, so they are refused
 	iceConfig ICEConfig
 }
 
-func NewSignalingServer(auth *Authenticator, access RoomAccessChecker, iceConfig ICEConfig) *SignalingServer {
+func NewSignalingServer(auth TokenVerifier, access RoomAccessChecker, iceConfig ICEConfig) *SignalingServer {
 	return &SignalingServer{auth: auth, access: access, iceConfig: iceConfig}
 }
 
