@@ -19,12 +19,19 @@ func main() {
 	log.Printf("[Server] Starting server on port %s...", *port)
 	log.Printf("[Server] Development mode authentication bypass: %t", *useDevMode)
 
-	// 2. Initialize WebRTC SFU Media Engine
-	initWebRTC()
+	// 2. Load STUN/TURN settings and initialize the WebRTC SFU media engine
+	iceConfig, err := LoadICEConfig(os.Getenv)
+	if err != nil {
+		log.Fatalf("[Server] Invalid ICE configuration: %v", err)
+	}
+	iceConfig.LogSummary()
+	if err := initWebRTC(iceConfig); err != nil {
+		log.Fatalf("[Server] Failed to initialize WebRTC: %v", err)
+	}
 
 	// 3. Initialize Authenticator
 	ctx := context.Background()
-	
+
 	// If credentials file is provided, use it even if dev mode is set (to allow testing production flow)
 	credsPath := *firebaseCreds
 	if credsPath == "" {
@@ -39,7 +46,7 @@ func main() {
 	log.Println("[Server] Authenticator initialized successfully.")
 
 	// 4. Create Signaling Server
-	signalServer := NewSignalingServer(auth)
+	signalServer := NewSignalingServer(auth, iceConfig)
 
 	// 5. Register HTTP Handlers
 	http.HandleFunc("/ws", signalServer.HandleConnection)
@@ -47,7 +54,7 @@ func main() {
 
 	// Serve static files or client dashboard if we decide to compile flutter to the same build folder.
 	// For this PoC, running the client separately is cleaner. Let's add CORS headers if needed.
-	
+
 	// 6. Start HTTP Server
 	addr := fmt.Sprintf(":%s", *port)
 	log.Printf("[Server] WebSocket Signaling and WebRTC SFU listening on %s", addr)
