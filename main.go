@@ -12,7 +12,7 @@ import (
 func main() {
 	// 1. Command Line Flags
 	port := flag.String("port", "8080", "Port to run the signaling and media server on")
-	useDevMode := flag.Bool("dev", true, "Enable local development authentication bypass (dev-token-UID)")
+	useDevMode := flag.Bool("dev", false, "Enable local development authentication bypass (dev-token-UID). Never use in production.")
 	firebaseCreds := flag.String("firebase-credentials", "", "Path to the Firebase Service Account JSON credentials file")
 	flag.Parse()
 
@@ -45,17 +45,28 @@ func main() {
 	}
 	log.Println("[Server] Authenticator initialized successfully.")
 
-	// 4. Create Signaling Server
-	signalServer := NewSignalingServer(auth, iceConfig)
+	// 4. Room membership checks (Firestore rooms/{roomId}: hostId + allowedUserIds)
+	access, err := auth.NewRoomAccessChecker(ctx)
+	if err != nil {
+		if !*useDevMode {
+			log.Fatalf("[Server] Room access checks need Firestore access: %v", err)
+		}
+		log.Printf("[Server] WARNING: room access checks unavailable (%v). Only dev-token logins can join calls.", err)
+	} else {
+		log.Println("[Server] Room access checks enabled (Firestore).")
+	}
 
-	// 5. Register HTTP Handlers
+	// 5. Create Signaling Server
+	signalServer := NewSignalingServer(auth, access, iceConfig)
+
+	// 6. Register HTTP Handlers
 	http.HandleFunc("/ws", signalServer.HandleConnection)
 	http.HandleFunc("/health", HandleHealthCheck)
 
 	// Serve static files or client dashboard if we decide to compile flutter to the same build folder.
 	// For this PoC, running the client separately is cleaner. Let's add CORS headers if needed.
 
-	// 6. Start HTTP Server
+	// 7. Start HTTP Server
 	addr := fmt.Sprintf(":%s", *port)
 	log.Printf("[Server] WebSocket Signaling and WebRTC SFU listening on %s", addr)
 	if err := http.ListenAndServe(addr, nil); err != nil {

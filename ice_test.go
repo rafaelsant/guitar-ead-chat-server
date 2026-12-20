@@ -114,7 +114,7 @@ func TestJoinedPayloadJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	s := NewSignalingServer(nil, cfg)
+	s := NewSignalingServer(nil, nil, cfg)
 	data, _ := json.Marshal(s.joinedPayload("u1", "sfu", time.Now()))
 	got := string(data)
 	for _, want := range []string{

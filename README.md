@@ -12,6 +12,11 @@ We use Gitflow with the naming conventions:
 1. Run `go mod tidy`
 2. Run `go run . -port 8080 -dev=true`
 
+## Who can join a call
+On `join`, the server verifies the Firebase ID token, then reads `rooms/{roomId}` in Firestore. Only the room's `hostId` and users listed in `allowedUserIds` (the teacher-approved students) can join. The call type, participant limit and time limit come from that document, not from the client.
+
+Dev mode is **off by default**. `-dev=true` accepts `dev-token-{uid}` tokens, which skip the Firestore check; use it only on your own machine. Without dev mode the server needs Firestore credentials (`-firebase-credentials`, `FIREBASE_CREDENTIALS` or `GOOGLE_APPLICATION_CREDENTIALS`) and refuses to start without them.
+
 ## Connecting on strict networks (STUN/TURN)
 Students on school, company or some mobile networks often cannot reach the SFU directly (UDP blocked, symmetric NAT). Those calls only connect through a TURN relay. The server reads its STUN/TURN settings from environment variables and sends them to the app in the `joined` message (`iceServers`, `iceTransportPolicy`), so the relay can change without rebuilding the Flutter client.
 
